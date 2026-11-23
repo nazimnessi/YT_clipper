@@ -19,6 +19,7 @@ import cv2
 
 from utils import log as logs
 from utils.faces import FaceDetector
+from utils.progress import clip_label
 from utils import video_layout as video_layouts
 
 log = logs.get("frame")
@@ -279,12 +280,12 @@ def run(job, clip: dict):
             )
         if layout_mode_matches and (not suggested_layouts or video_layout_path.exists()):
             log.info(f"clip {n}: framing already decided - skipping")
-            with job.pipe.step("frame", f"clip {n} (cached)"):
+            with job.pipe.step("frame", clip_label(clip, cached=True)):
                 return
     meta = job.clip_meta(n)
     video_info = job.load("info.json", default={})
     video_type = video_layouts.classify_video(video_info)
-    with job.pipe.step("frame", f"clip {n}") as step:
+    with job.pipe.step("frame", clip_label(clip)) as step:
         detector = FaceDetector(s.models_dir)
         W, H, shots = analyse(job.clip_dir(n) / "source.mp4", meta["trim_start"], meta["trim_end"], detector, step)
         if s.layout == "auto":

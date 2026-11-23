@@ -85,7 +85,10 @@ If you don't give `--url`, the script uses the **first row of `input_video.xlsx`
 | `--url` | – | YouTube link |
 | `--excel` | `input_video.xlsx` | input Excel file |
 | `--clips` | 3 | number of clips |
+| `CLIPS_TO_DOWNLOAD` in `.env` | `All` | clips to download and process this run; set a positive number to process only the first N clips |
 | `--min-sec` / `--max-sec` | 20 / 59 | allowed clip length |
+| `--split-start` / `--split-end` | – | split this source range into consecutive clips; accepts seconds, `MM:SS`, or `HH:MM:SS` |
+| `--split-duration` | 60 | target duration for split mode: `30` or `60` seconds |
 | `--layout` | auto | `auto` selects a video-type layout; `single` / `stacked` / `wide` preserve legacy framing overrides |
 | `--ai` | auto | `auto` (ranked Claude, Gemini, and Groq models, then heuristic) / `claude` / `gemini` / `groq` / `heuristic` |
 | `--whisper-model` | small | `tiny` / `base` / `small` / `medium` / `large-v3` |
@@ -101,6 +104,26 @@ If you don't give `--url`, the script uses the **first row of `input_video.xlsx`
 | `--config` | config.yaml | settings file |
 
 Command-line options override `config.yaml`, which overrides the built-in defaults.
+To divide a specific part of the source into consecutive clips instead of selecting
+highlights, provide both split timestamps:
+
+```powershell
+python main.py --url "https://youtu.be/ID" --split-start 00:05:00 --split-end 00:12:00 --split-duration 60
+```
+
+When the selected range contains source-video chapters, split mode makes one
+output per chapter and uses the chapter title; chapter lengths take precedence
+over the requested 30/60-second target. Otherwise, split mode uses the
+transcript and sampled video frames with a vision-capable Claude or Gemini model
+to choose natural endings. Those clips target the requested duration with about
+15 seconds of flexibility; cuts are kept contiguous, and a short final
+remainder is merged into the preceding clip. The existing per-clip fetch,
+transcription, framing, and rendering steps are reused. AI-based splitting
+requires a transcript and a working Claude or Gemini API key.
+Set `CLIPS_TO_DOWNLOAD=2` in `.env` to process only the first two clips in
+chronological order; set it to `All` to process every planned clip. The default
+is `All`.
+
 With `layout: auto`, the clipper matches YouTube title, description, and tags to
 podcast, gaming, reaction, tutorial, interview, single-person, or presentation
 layouts. Ambiguous metadata uses the general smart crop. Regions such as two

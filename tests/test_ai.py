@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from utils.ai import AIUnavailable, ask_json
+from utils.ai import AIUnavailable, ask_json, ask_json_with_images
 
 
 class AITests(unittest.TestCase):
@@ -34,6 +34,27 @@ class AITests(unittest.TestCase):
         }), patch("utils.ai.retry", side_effect=fake_retry):
             with self.assertRaises(AIUnavailable):
                 ask_json("", list, settings, log)
+
+    def test_multimodal_request_uses_configured_vision_provider(self):
+        settings = SimpleNamespace(ai="auto", ai_model_hierarchy=[])
+        images = [("frame at 12 seconds", b"jpeg")]
+        with patch("utils.ai.model_chain", return_value=[("gemini", "vision-model")]), \
+                patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}), \
+                patch("utils.ai._gemini_with_images", return_value='[{"ok": true}]') as provider, \
+                patch("utils.ai.retry", side_effect=lambda fn, **kwargs: fn()):
+            result, label = ask_json_with_images(
+                "prompt", images, list[dict], settings, logging.getLogger("test")
+            )
+
+        self.assertEqual(result, [{"ok": True}])
+        self.assertEqual(label, "gemini:vision-model")
+        provider.assert_called_once_with("prompt", 4096, "vision-model", images)
+
+    def test_multimodal_request_rejects_groq_only(self):
+        settings = SimpleNamespace(ai="groq", ai_model_hierarchy=["groq:model"])
+
+        with self.assertRaisesRegex(AIUnavailable, "vision-capable"):
+            ask_json_with_images("prompt", [], list, settings, logging.getLogger("test"))
 
 
 if __name__ == "__main__":

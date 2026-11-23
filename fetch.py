@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from utils import ffmpeg
 from utils import log as logs
+from utils.progress import clip_label
 from utils import youtube as yt
 from utils.retry import retry
 
@@ -16,14 +17,23 @@ def run(job, clip: dict):
     s, n = job.settings, clip["index"]
     key = f"clip_{n}.fetch"
     out = job.clip_dir(n) / "source.mp4"
-    if job.should_skip(key) and out.exists():
-        log.info(f"clip {n}: already downloaded - skipping")
-        with job.pipe.step("fetch", f"clip {n} (cached)"):
+    meta = job.clip_meta(n)
+    cache_matches = (
+        meta.get("start") == clip["start"]
+        and meta.get("end") == clip["end"]
+        and meta.get("title") == clip["title"]
+        and meta.get("split_range", False) == clip.get("split_range", False)
+    )
+    if not cache_matches:
+        job.state.clear(prefix=f"clip_{n}.")
+    if job.should_skip(key) and out.exists() and cache_matches:
+        log.info(f"{clip_label(clip, cached=True)}: already downloaded - skipping")
+        with job.pipe.step("fetch", clip_label(clip, cached=True)):
             return
     duration = job.load("info.json", default={}).get("duration") or clip["end"] + s.pad_sec
     a = max(0.0, clip["start"] - s.pad_sec)
     b = min(duration, clip["end"] + s.pad_sec)
-    with job.pipe.step("fetch", f"clip {n}") as step:
+    with job.pipe.step("fetch", clip_label(clip)) as step:
         log.info(f"clip {n}: downloading {a:.1f}-{b:.1f}s")
         retry(lambda: yt.download_section(job.url, a, b, out, s, log, step=step), attempts=3, log=log,
               what=f"download clip {n}")
@@ -33,7 +43,8 @@ def run(job, clip: dict):
     job.update_clip_meta(n, index=n, title=clip["title"], start=clip["start"], end=clip["end"],
                          section_start=round(a, 2), section_end=round(b, 2),
                          section_duration=round(info["duration"], 2),
-                         width=info["width"], height=info["height"], fps=info["fps"])
+                         width=info["width"], height=info["height"], fps=info["fps"],
+                         split_range=clip.get("split_range", False))
     log.info(f"clip {n}: {info['width']}x{info['height']} @ {info['fps']:.0f}fps, {info['duration']:.1f}s, "
              f"{out.stat().st_size / 1e6:.1f} MB")
     job.state.mark(key)

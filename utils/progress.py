@@ -11,6 +11,13 @@ WEIGHTS = {"ingest": 3, "highlight": 4, "fetch": 6, "transcribe": 10, "frame": 4
 PER_CLIP = ["fetch", "transcribe", "frame", "render"]
 
 
+def clip_label(clip: dict, cached: bool = False) -> str:
+    number = clip["index"]
+    total = clip.get("progress_total")
+    label = f"Clip {number}/{total}" if total else f"clip {number}"
+    return f"{label} (cached)" if cached else label
+
+
 def total_weight(n_clips: int, upload: bool) -> float:
     per_clip = sum(WEIGHTS[s] for s in PER_CLIP) + (WEIGHTS["publish"] if upload else 0)
     return WEIGHTS["ingest"] + WEIGHTS["highlight"] + n_clips * per_clip

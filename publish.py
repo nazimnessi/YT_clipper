@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from utils import log as logs
 from utils import youtube as yt
 from utils.ai import AIUnavailable, ask_json
+from utils.progress import clip_label
 
 log = logs.get("publish")
 
@@ -53,10 +54,10 @@ def run(job, clip: dict):
         return
     if job.should_skip(key):
         log.info(f"clip {n}: already uploaded - {job.load(f'clip_{n}', 'upload.json', default={}).get('url')}")
-        with job.pipe.step("publish", f"clip {n} (cached)"):
+        with job.pipe.step("publish", clip_label(clip, cached=True)):
             return
     meta = job.clip_meta(n)
-    with job.pipe.step("publish", f"clip {n}", total=1) as step:
+    with job.pipe.step("publish", clip_label(clip), total=1) as step:
         md = make_metadata(job, clip, meta, s)
         step.update(label="uploading")
         url = yt.upload(job.clip_dir(n) / "final.mp4", md["title"], md["description"],

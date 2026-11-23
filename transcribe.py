@@ -5,11 +5,19 @@ Output per clip: clip_N/words.json  and  clip.json {trim_start, trim_end, words}
 from __future__ import annotations
 
 from utils import log as logs
+from utils.progress import clip_label
 
 log = logs.get("transcribe")
 _MODEL = None
 PAUSE = 0.35           # gap (s) between words that counts as a natural break
 SNAP_WINDOW = 3.0      # how far (s) we may move a clip edge to land on a break
+
+
+def whisper_language(language: str | None) -> str | None:
+    """Convert locale tags such as en-US to Whisper's base language code."""
+    if not language:
+        return None
+    return language.strip().replace("_", "-").split("-", 1)[0].lower() or None
 
 
 def _load_model(s):
@@ -33,7 +41,7 @@ def _load_model(s):
 def transcribe_file(path, s, step=None, language=None) -> tuple[list[dict], str]:
     """Return ([{start,end,text,words:[{w,s,e}]}], language). Times relative to the file."""
     model = _load_model(s)
-    segments, info = model.transcribe(str(path), language=language or s.language,
+    segments, info = model.transcribe(str(path), language=whisper_language(language or s.language),
                                       word_timestamps=True, vad_filter=True)
     dur = info.duration or 1
     out = []
@@ -91,11 +99,11 @@ def run(job, clip: dict):
     key = f"clip_{n}.transcribe"
     if job.should_skip(key):
         log.info(f"clip {n}: already transcribed - skipping")
-        with job.pipe.step("transcribe", f"clip {n} (cached)"):
+        with job.pipe.step("transcribe", clip_label(clip, cached=True)):
             return
     meta = job.clip_meta(n)
     src = job.clip_dir(n) / "source.mp4"
-    with job.pipe.step("transcribe", f"clip {n}") as step:
+    with job.pipe.step("transcribe", clip_label(clip)) as step:
         segs, lang = transcribe_file(src, s, step, language=job.load("info.json", default={}).get("language"))
         words = flat_words(segs)
         job.save(segs, f"clip_{n}", "words.json")
@@ -103,9 +111,12 @@ def run(job, clip: dict):
         # clip times relative to the downloaded section file
         t_start = clip["start"] - meta["section_start"]
         t_end = clip["end"] - meta["section_start"]
-        start, end = snap_edges(words, t_start, t_end, s.min_sec, s.max_sec)
-        start = max(0.0, start - 0.15)
-        end = min(meta.get("section_duration", end + 1), end + 0.3)
+        if clip.get("split_range"):
+            start, end = t_start, t_end
+        else:
+            start, end = snap_edges(words, t_start, t_end, s.min_sec, s.max_sec)
+            start = max(0.0, start - 0.15)
+            end = min(meta.get("section_duration", end + 1), end + 0.3)
         clip_words = [{"w": w["w"], "s": round(w["s"] - start, 2), "e": round(w["e"] - start, 2)}
                       for w in words if w["s"] >= start - 0.05 and w["e"] <= end + 0.05]
         job.update_clip_meta(n, trim_start=round(start, 2), trim_end=round(end, 2),

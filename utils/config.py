@@ -2,12 +2,37 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 from typing import Literal, Optional
 
 import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def parse_timestamp(value) -> float:
+    """Parse seconds, MM:SS, or HH:MM:SS into seconds."""
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    else:
+        parts = str(value).strip().split(":")
+        if len(parts) == 1:
+            seconds = float(parts[0])
+        elif len(parts) in (2, 3):
+            try:
+                numbers = [float(part) for part in parts]
+            except ValueError as exc:
+                raise ValueError(f"invalid timestamp: {value!r}") from exc
+            if any(part < 0 for part in numbers) or any(part >= 60 for part in numbers[1:]):
+                raise ValueError(f"invalid timestamp: {value!r}")
+            seconds = sum(part * 60 ** (len(numbers) - index - 1)
+                          for index, part in enumerate(numbers))
+        else:
+            raise ValueError(f"invalid timestamp: {value!r}")
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("timestamp must be a finite non-negative value")
+    return seconds
 
 
 class SubtitleStyle(BaseModel):
@@ -32,6 +57,9 @@ class Settings(BaseModel):
     max_sec: float = Field(59, le=180)
     layout: Literal["auto", "single", "stacked", "wide"] = "auto"
     pad_sec: float = 3.0                   # extra seconds downloaded around each clip
+    split_start: Optional[float] = None
+    split_end: Optional[float] = None
+    split_duration: Literal[30, 60] = 60
 
     # AI
     ai: Literal["auto", "claude", "gemini", "groq", "heuristic"] = "auto"
@@ -87,7 +115,16 @@ class Settings(BaseModel):
     def _check(self):
         if self.max_sec <= self.min_sec:
             raise ValueError(f"max_sec ({self.max_sec}) must be greater than min_sec ({self.min_sec})")
+        if (self.split_start is None) != (self.split_end is None):
+            raise ValueError("split_start and split_end must be provided together")
+        if self.split_start is not None and self.split_end <= self.split_start:
+            raise ValueError("split_end must be greater than split_start")
         return self
+
+    @field_validator("split_start", "split_end", mode="before")
+    @classmethod
+    def _parse_split_timestamp(cls, value):
+        return None if value is None else parse_timestamp(value)
 
     @field_validator("ai_model_hierarchy")
     @classmethod
@@ -111,6 +148,9 @@ def build_parser(standalone: bool = False) -> argparse.ArgumentParser:
     p.add_argument("--clips", type=int, help="number of clips to make (default 3)")
     p.add_argument("--min-sec", dest="min_sec", type=float, help="min clip length (default 20)")
     p.add_argument("--max-sec", dest="max_sec", type=float, help="max clip length (default 59)")
+    p.add_argument("--split-start", type=parse_timestamp, help="split range start (seconds, MM:SS, or HH:MM:SS)")
+    p.add_argument("--split-end", type=parse_timestamp, help="split range end (seconds, MM:SS, or HH:MM:SS)")
+    p.add_argument("--split-duration", type=int, choices=[30, 60], help="target split length: 30 or 60 seconds")
     p.add_argument("--layout", choices=["auto", "single", "stacked", "wide"], help="framing (default auto)")
     p.add_argument("--ai", choices=["auto", "claude", "gemini", "groq", "heuristic"],
                    help="highlight AI (default auto)")

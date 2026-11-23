@@ -10,6 +10,7 @@ Re-running the same command resumes from where it stopped (use --force to redo e
 """
 from __future__ import annotations
 
+import os
 import sys
 import time
 import traceback
@@ -38,6 +39,21 @@ CLIP_STEPS = [("fetch", fetch.run), ("transcribe", transcribe.run), ("frame", fr
               ("render", render.run), ("publish", publish.run)]
 
 
+def clips_to_download(value: str | None = None) -> int | None:
+    """Return a positive clip limit, or None when all clips should be processed."""
+    setting = os.getenv("CLIPS_TO_DOWNLOAD", "All") if value is None else value
+    normalized = setting.strip().lower()
+    if normalized == "all":
+        return None
+    try:
+        limit = int(normalized)
+    except ValueError as exc:
+        raise ValueError("CLIPS_TO_DOWNLOAD must be 'All' or a positive integer") from exc
+    if limit < 1:
+        raise ValueError("CLIPS_TO_DOWNLOAD must be 'All' or a positive integer")
+    return limit
+
+
 def resolve_input(s):
     rows = excel.read_rows(s.excel)
     url = s.url
@@ -53,10 +69,14 @@ def resolve_input(s):
 
 
 def banner(s, vid, account, log_file):
+    clip_limit = clips_to_download()
     t = Table.grid(padding=(0, 2))
     t.add_row("Video", watch_url(vid))
     t.add_row("YT account", account or "-")
     t.add_row("Clips", f"{s.clips} x {s.min_sec:.0f}-{s.max_sec:.0f}s, layout {s.layout}")
+    t.add_row("Clips to process", "All" if clip_limit is None else str(clip_limit))
+    if s.split_start is not None:
+        t.add_row("Split range", f"{s.split_start:.1f}-{s.split_end:.1f}s, target {s.split_duration}s")
     t.add_row("AI", f"{s.ai} ({len(s.ai_model_hierarchy)} ranked models)")
     t.add_row("Whisper", f"{s.whisper_model} on {s.whisper_device}")
     t.add_row("Upload", f"ON ({s.privacy})" if s.upload else "OFF (use --upload to enable)")
@@ -125,9 +145,15 @@ def main():
                 console.print(f"[red]{message}[/]")
                 save_results()
                 sys.exit(2)
+            total_clips = len(clips)
+            clip_limit = clips_to_download()
+            if clip_limit is not None:
+                clips = clips[:clip_limit]
+                log.info(f"processing first {len(clips)} clip(s) (CLIPS_TO_DOWNLOAD={clip_limit})")
             pipe.set_total(total_weight(len(clips), s.upload))
 
             for clip in clips:
+                clip = clip | {"progress_total": total_clips}
                 n = clip["index"]
                 rec = {"index": n, "title": clip["title"], "picked_by": clip.get("picked_by"),
                        "start": clip["start"], "end": clip["end"], "status": "ok"}

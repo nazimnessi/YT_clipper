@@ -10,13 +10,16 @@ Output: highlights.json  [{index, start, end, title, score, reason, picked_by}]
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import List
 
+import cv2
 from pydantic import BaseModel, Field
 
 from utils import log as logs
-from utils.ai import AIUnavailable, ask_json
+from utils import youtube as yt
+from utils.ai import AIUnavailable, ask_json, ask_json_with_images
 
 log = logs.get("highlight")
 N_CANDIDATES = 12
@@ -36,6 +39,12 @@ class Score(BaseModel):
     standalone: float = Field(ge=0, le=10)
     emotion: float = Field(ge=0, le=10)
     title: str = ""
+
+
+class SplitCut(BaseModel):
+    end: float
+    title: str = ""
+    reason: str = ""
 
 
 PASS1 = """You are an expert short-form video editor who finds viral YouTube Shorts inside long videos.
@@ -71,6 +80,18 @@ Return ONLY a JSON array, one entry per candidate:
 
 CANDIDATES:
 {candidates}"""
+
+SPLIT_PROMPT = """You are an expert video editor dividing a user-selected part of a video into consecutive short videos.
+
+The requested source range is {start:.2f} to {end:.2f} seconds. The target duration is {target} seconds; aim for {lower}-{upper} seconds per clip, but prioritize complete thoughts and natural topic endings.
+Use the transcript and the attached video frames. Frames are sampled in time order and labeled with approximate source timestamps. Choose cuts where a sentence, explanation, story beat, or visual moment has reached a satisfying ending. Never end in the middle of a sentence or action. Avoid cuts that make a clip depend on the previous clip.
+Cover the entire requested range without gaps or overlaps. Return one entry per clip, with each entry's end as an absolute source timestamp. The last entry must end at {end:.2f}.
+
+Return ONLY a JSON array:
+[{{"end": <absolute seconds>, "title": "<short title in the spoken language>", "reason": "<why this is a complete ending>"}}]
+
+TRANSCRIPT (lines include source timestamps):
+{transcript}"""
 
 
 # ---------------------------------------------------------------- signals
@@ -159,6 +180,172 @@ def text_between(segs, a, b) -> str:
     return " ".join(x["text"] for x in segs if x["end"] > a and x["start"] < b)
 
 
+def _sample_video_frames(path, start: float, end: float, limit: int = 24) -> list[tuple[str, bytes]]:
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise RuntimeError(f"cannot open downloaded split range: {path}")
+    try:
+        duration = end - start
+        count = min(limit, max(2, math.ceil(duration / 15) + 1))
+        offsets = [min(duration - 0.1, duration * i / (count - 1)) for i in range(count)]
+        frames = []
+        for offset in offsets:
+            cap.set(cv2.CAP_PROP_POS_MSEC, max(0, offset) * 1000)
+            ok, image = cap.read()
+            if not ok:
+                continue
+            height, width = image.shape[:2]
+            if width > 640:
+                image = cv2.resize(image, (640, max(1, round(height * 640 / width))))
+            ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 65])
+            if ok:
+                frames.append((f"Video frame at approximately {start + offset:.2f} seconds.", encoded.tobytes()))
+        if not frames:
+            raise RuntimeError(f"could not sample video frames from {path}")
+        return frames
+    finally:
+        cap.release()
+
+
+def _split_clips(cuts, segs, start: float, end: float, target: int) -> list[dict]:
+    """Turn proposed clip ends into a contiguous plan, preferring transcript line endings."""
+    tolerance = 15
+    min_length, max_length = max(10, target - tolerance), target + tolerance
+    line_ends = sorted({float(sg["end"]) for sg in segs if start < sg["end"] < end})
+    ordered_cuts = sorted(cuts, key=lambda proposal: proposal.end)
+    final_cut = next((cut for cut in reversed(ordered_cuts) if abs(cut.end - end) <= 0.1), None)
+    result, cursor = [], start
+
+    for cut in ordered_cuts:
+        proposed_end = float(cut.end)
+        if proposed_end >= end - 0.1:
+            break
+        allowed = [point for point in line_ends
+                   if cursor + min_length <= point <= min(cursor + max_length, end - 0.1)]
+        near = [point for point in allowed if abs(point - proposed_end) <= 3.5]
+        if near:
+            cut_end = min(near, key=lambda point: abs(point - proposed_end))
+        elif cursor + min_length <= proposed_end <= min(cursor + max_length, end - 0.1):
+            cut_end = proposed_end
+        else:
+            continue
+        if cut_end - cursor < min_length:
+            continue
+        result.append({
+            "start": round(cursor, 2),
+            "end": round(cut_end, 2),
+            "title": cut.title.strip() or text_between(segs, cursor, cut_end)[:70],
+            "reason": cut.reason,
+        })
+        cursor = cut_end
+
+    if end > cursor:
+        if end - cursor > max_length:
+            return []
+        if result and end - cursor < min_length:
+            result[-1]["end"] = round(end, 2)
+            result[-1]["title"] = (result[-1]["title"] or text_between(segs, result[-1]["start"], end)[:70])
+        else:
+            result.append({
+                "start": round(cursor, 2),
+                "end": round(end, 2),
+                "title": (final_cut.title.strip() if final_cut else "")
+                         or text_between(segs, cursor, end)[:70] or "Video segment",
+                "reason": final_cut.reason if final_cut else "End of selected range",
+            })
+    return [
+        clip | {"index": index, "score": 0, "picked_by": "vision AI", "split_range": True}
+        for index, clip in enumerate(result, 1)
+    ]
+
+
+def _chapter_clips(chapters, start: float, end: float) -> list[dict] | None:
+    """Make one clip per chapter when chapter starts cover the requested range."""
+    valid = []
+    for chapter in chapters or []:
+        try:
+            chapter_start = float(chapter["start_time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        title = str(chapter.get("title") or "").strip()
+        if chapter_start >= 0 and title:
+            valid.append((chapter_start, title))
+    valid.sort()
+    if not valid or valid[0][0] > start:
+        return None
+
+    cuts = sorted({chapter_start for chapter_start, _ in valid if start < chapter_start < end})
+    boundaries = [start, *cuts, end]
+    clips = []
+    for clip_start, clip_end in zip(boundaries, boundaries[1:]):
+        title = next(title for chapter_start, title in reversed(valid) if chapter_start <= clip_start)
+        clips.append({
+            "start": round(clip_start, 2),
+            "end": round(clip_end, 2),
+            "title": title[:70],
+            "reason": "Source video chapter",
+            "chapter": True,
+            "split_range": True,
+        })
+    return [
+        clip | {"index": index, "score": 0, "picked_by": "source chapters"}
+        for index, clip in enumerate(clips, 1)
+    ]
+
+
+def _split_range(job, info: dict, segs: list[dict]) -> list[dict]:
+    s = job.settings
+    start, end = s.split_start, s.split_end
+    duration = info.get("duration")
+    if duration and end > duration:
+        raise ValueError(f"split end {end:.2f}s exceeds video duration {duration:.2f}s")
+    clips = _chapter_clips(info.get("chapters"), start, end)
+    if clips is not None:
+        job.save(clips, "highlights.json")
+        job.state.mark(
+            "highlight", clips=len(clips), mode="split_chapters",
+            split_start=start, split_end=end, split_duration=s.split_duration,
+        )
+        log.info(f"using {len(clips)} source chapters as split boundaries")
+        return clips
+
+    selected = [sg for sg in segs if sg["end"] > start and sg["start"] < end]
+    if not selected:
+        raise RuntimeError("no transcript is available in the selected split range")
+
+    analysis_path = job.path("split-analysis.mp4")
+    try:
+        with job.pipe.step("highlight", "analyzing split range", total=3) as step:
+            yt.download_section(job.url, start, end, analysis_path, s, log, step=step)
+            images = _sample_video_frames(analysis_path, start, end)
+            prompt = SPLIT_PROMPT.format(
+                start=start, end=end, target=s.split_duration,
+                lower=max(10, s.split_duration - 15), upper=s.split_duration + 15,
+                transcript=transcript_text(selected),
+            )
+            proposals, provider = ask_json_with_images(
+                prompt, images, List[SplitCut], s, log, what="plan meaningful split boundaries"
+            )
+            step.update(completed=2, label=f"validating boundaries ({provider})")
+            clips = _split_clips(proposals, selected, start, end, s.split_duration)
+            if not clips:
+                raise RuntimeError("AI did not propose any usable split boundaries")
+            job.save(clips, "highlights.json")
+            job.state.mark(
+                "highlight", clips=len(clips), mode="split_range",
+                split_start=start, split_end=end, split_duration=s.split_duration,
+            )
+            step.update(completed=3)
+    finally:
+        if analysis_path.exists():
+            analysis_path.unlink()
+
+    for clip in clips:
+        log.info(f"split {clip['index']}: {clip['start']:.1f}-{clip['end']:.1f}s "
+                 f"({clip['end'] - clip['start']:.0f}s) [{provider}] \"{clip['title']}\"")
+    return clips
+
+
 # ---------------------------------------------------------------- clean-up
 def fit_and_dedupe(cands, segs, duration, s, n) -> list[dict]:
     starts = [x["start"] for x in segs] or [0.0]
@@ -245,7 +432,30 @@ def heuristic_pick(segs, heatmap, ctimes, s) -> list[dict]:
 
 def run(job) -> list[dict]:
     s = job.settings
-    if job.should_skip("highlight") and job.clips():
+    if s.split_start is not None:
+        info = job.load("info.json")
+        segs = job.load("captions.json", default=[])
+        if info.get("duration") and s.split_end > info["duration"]:
+            raise ValueError(
+                f"split end {s.split_end:.2f}s exceeds video duration {info['duration']:.2f}s"
+            )
+        chapter_clips = _chapter_clips(
+            info.get("chapters"), s.split_start, s.split_end
+        )
+        mode = "split_chapters" if chapter_clips is not None else "split_range"
+        state = job.state.data.get("highlight", {})
+        if (job.should_skip("highlight") and state.get("mode") == mode
+                and state.get("split_start") == s.split_start
+                and state.get("split_end") == s.split_end
+                and state.get("split_duration") == s.split_duration and job.clips()):
+            log.info("split boundaries already planned - skipping")
+            with job.pipe.step("highlight", "(cached)"):
+                return job.clips()
+        if chapter_clips is None and not segs:
+            raise RuntimeError("no transcript available - cannot split the selected range")
+        return _split_range(job, info, segs)
+    if (job.should_skip("highlight") and job.clips()
+            and job.state.data.get("highlight", {}).get("mode") not in {"split_range", "split_chapters"}):
         log.info("highlights already chosen - skipping")
         with job.pipe.step("highlight", "(cached)"):
             return job.clips()

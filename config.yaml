@@ -10,6 +10,10 @@ clips:
   max_sec: 59
   layout: auto # auto selects a video-type layout; single | stacked | wide keep legacy framing
   pad_sec: 3 # extra seconds downloaded around each clip
+  # Optional: provide both to split only a source-video range into 30s or 60s clips.
+  # split_start: "00:05:00"
+  # split_end: "00:12:00"
+  split_duration: 60
 
 ai:
   ai: auto # ranked mixed-provider fallback; or limit to claude | gemini | groq | heuristic

@@ -14,6 +14,7 @@ import shutil
 
 from utils import ffmpeg
 from utils import log as logs
+from utils.progress import clip_label
 
 log = logs.get("render")
 W_OUT, H_OUT = 1080, 1920
@@ -217,7 +218,7 @@ def run(job, clip: dict):
     if (job.should_skip(key) and final.exists()
             and meta.get("render_key") == render_key):
         log.info(f"clip {n}: already rendered - skipping")
-        with job.pipe.step("render", f"clip {n} (cached)"):
+        with job.pipe.step("render", clip_label(clip, cached=True)):
             return
     t0, t1 = meta["trim_start"], meta["trim_end"]
     duration = t1 - t0
@@ -236,7 +237,7 @@ def run(job, clip: dict):
         args += ["-map", "[aout]", "-c:a", "aac", "-b:a", "160k"]
     args += ["-c:v", "libx264", "-preset", "medium", "-crf", str(s.crf), "-pix_fmt", "yuv420p",
              "-movflags", "+faststart", "final.mp4"]
-    with job.pipe.step("render", f"clip {n}") as step:
+    with job.pipe.step("render", clip_label(clip)) as step:
         ffmpeg.run(args, duration=duration, on_progress=lambda f: step.fraction(f, label=f"{f * 100:.0f}%"),
                    log=log, cwd=cdir)
     out = ffmpeg.probe(final)
