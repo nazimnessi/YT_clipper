@@ -55,7 +55,7 @@ subtitles:
 
 upload:
   upload: false # OFF by default - use --upload to enable
-  privacy: private # private | unlisted | public
+  privacy: public # private | unlisted | public
   category_id: "22" # 22 = People & Blogs
   client_secret: client_secret.json
   token: token.json

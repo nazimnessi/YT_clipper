@@ -95,7 +95,7 @@ If you don't give `--url`, the script uses the **first row of `input_video.xlsx`
 | `--whisper-device` | auto | `auto` / `cpu` / `cuda` |
 | `--language` | auto | spoken language, for example `en`, `hi`, `ml` |
 | `--upload` | **off** | upload the finished clips to YouTube |
-| `--privacy` | private | privacy setting when uploading |
+| `--privacy` | public | privacy setting when uploading |
 | `--out` | data | output folder |
 | `--cookies-from-browser` | – | `chrome` / `edge` / `firefox`, if YouTube says "confirm you're not a bot" |
 | `--force` | off | redo every step (otherwise the run resumes) |

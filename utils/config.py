@@ -93,7 +93,7 @@ class Settings(BaseModel):
 
     # upload (OFF by default)
     upload: bool = False
-    privacy: Literal["private", "unlisted", "public"] = "private"
+    privacy: Literal["private", "unlisted", "public"] = "public"
     category_id: str = "22"
     client_secret: Path = Path("client_secret.json")
     token: Path = Path("token.json")
