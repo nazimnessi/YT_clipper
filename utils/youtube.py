@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from utils import net
@@ -56,6 +58,208 @@ def extract_info(url: str, s, log, comments: bool = True) -> dict:
         o["extractor_args"] = {"youtube": {"max_comments": ["100", "100", "0", "0"], "comment_sort": ["top"]}}
     with yt_dlp.YoutubeDL(o) as ydl:
         return ydl.sanitize_info(ydl.extract_info(url, download=False))
+
+
+def processed_video_ids(out_dir: Path | None) -> set[str]:
+    """Return video IDs under `out_dir` that have already been processed or uploaded."""
+    if not out_dir or not Path(out_dir).exists():
+        return set()
+    ids: set[str] = set()
+    for folder in Path(out_dir).iterdir():
+        if not folder.is_dir():
+            continue
+        if (folder / "results.json").exists() or any(folder.glob("clip_*/final.mp4")) or any(folder.glob("clip_*/upload.json")):
+            ids.add(folder.name)
+            continue
+        state_file = folder / "state.json"
+        if state_file.exists():
+            try:
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if any(isinstance(v, dict) and v.get("status") == "done" for v in state.values()):
+                ids.add(folder.name)
+    return ids
+
+
+def _parse_upload_date(info: dict) -> date | None:
+    raw = str(info.get("upload_date") or "").strip()
+    if len(raw) == 8 and raw.isdigit():
+        try:
+            return datetime.strptime(raw, "%Y%m%d").date()
+        except ValueError:
+            pass
+    for key in ("timestamp", "release_timestamp"):
+        ts = info.get(key)
+        if isinstance(ts, (int, float)) and ts > 0:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).date()
+    return None
+
+
+def _lang_code_matches(code: str | None, target: str) -> bool:
+    c = (code or "").strip().lower()
+    return bool(c) and (c == target or c.startswith(f"{target}-") or c.startswith(f"{target}_"))
+
+
+def _matches_language(info: dict, target_lang: str) -> tuple[bool, str | None]:
+    target = (target_lang or "").strip().lower()
+    if not target or target == "any":
+        return True, info.get("language")
+    lang = info.get("language")
+    if lang:
+        return _lang_code_matches(lang, target), lang
+    for key in ("automatic_captions", "subtitles"):
+        tracks = info.get(key) or {}
+        if any(k.lower() == f"{target}-orig" for k in tracks):
+            return True, target
+    for fmt in info.get("formats") or []:
+        if fmt.get("acodec") not in (None, "none") and _lang_code_matches(fmt.get("language"), target):
+            return True, fmt.get("language")
+    return False, None
+
+
+def search_niche(query: str, s, log, limit: int = 40) -> list[dict]:
+    """Run a fast flat YouTube search via yt-dlp for `query`."""
+    import yt_dlp
+    o = _base_opts(s, log) | {
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+        "extractor_args": {"youtubetab": {"approximate_date": ["1"]}},
+    }
+    with yt_dlp.YoutubeDL(o) as ydl:
+        res = ydl.extract_info(f"ytsearch{limit}:{query}", download=False) or {}
+    return [e for e in (res.get("entries") or []) if isinstance(e, dict)]
+
+
+def _collect_flat_candidates(entries: list[dict], seen_ids: set[str], cutoff_ts: float,
+                             min_duration: int, skips: Counter) -> list[dict]:
+    candidates = []
+    seen_in_search: set[str] = set()
+    for entry in entries:
+        vid = entry.get("id")
+        if not vid or vid in seen_in_search:
+            continue
+        seen_in_search.add(vid)
+        if vid in seen_ids:
+            skips["already_processed"] += 1
+            continue
+        if "/shorts/" in (entry.get("url") or ""):
+            skips["shorts"] += 1
+            continue
+        if entry.get("live_status") in ("is_live", "is_upcoming"):
+            skips["live"] += 1
+            continue
+        dur = entry.get("duration")
+        if dur is not None and dur < min_duration:
+            skips["too_short"] += 1
+            continue
+        ts = entry.get("timestamp")
+        if isinstance(ts, (int, float)) and ts < cutoff_ts - 3 * 86400:
+            skips["too_old"] += 1
+            continue
+        candidates.append(entry)
+    candidates.sort(key=lambda e: e.get("view_count") or 0, reverse=True)
+    return candidates
+
+
+def _inspect_niche_candidates(candidates: list[dict], s, log, cutoff_date: date, min_duration: int,
+                              target_lang: str, max_inspect: int, skips: Counter) -> dict | None:
+    inspected = 0
+    for cand in candidates[:max_inspect]:
+        vid = cand["id"]
+        inspected += 1
+        try:
+            full = extract_info(watch_url(vid), s, log, comments=False)
+        except Exception as exc:  # noqa: BLE001 - skip unavailable candidates
+            skips["unavailable"] += 1
+            log.debug(f"niche candidate {vid} skipped (extract error): {str(exc)[:120]}")
+            continue
+        if full.get("live_status") in ("is_live", "is_upcoming"):
+            skips["live"] += 1
+            continue
+        dur = full.get("duration") or 0
+        if dur < min_duration:
+            skips["too_short"] += 1
+            continue
+        up_date = _parse_upload_date(full)
+        if not up_date or up_date < cutoff_date:
+            skips["too_old"] += 1
+            continue
+        lang_ok, matched_lang = _matches_language(full, target_lang)
+        if not lang_ok:
+            skips["wrong_language"] += 1
+            continue
+
+        views = int(full.get("view_count") or cand.get("view_count") or 0)
+        title = full.get("title") or cand.get("title") or vid
+        channel = full.get("channel") or full.get("uploader") or cand.get("channel") or "Unknown"
+        upload_date_str = up_date.strftime("%Y-%m-%d")
+        return {
+            "id": vid,
+            "url": watch_url(vid),
+            "title": title,
+            "channel": channel,
+            "view_count": views,
+            "duration": int(dur),
+            "upload_date": upload_date_str,
+            "language": matched_lang or target_lang,
+            "inspected": inspected,
+        }
+    return None
+
+
+def find_top_niche_video(niche: str, s, log, out_dir: Path | None = None, min_duration: int = 180,
+                         search_limit: int = 40, max_inspect: int = 15) -> dict:
+    """Find the most-viewed recent long-form video in `niche` not yet in `out_dir`."""
+    query = (niche or "").strip()
+    if not query:
+        raise ValueError("Niche query must not be empty")
+    days = getattr(s, "niche_days", 7)
+    target_lang = getattr(s, "niche_language", "en")
+    out_root = out_dir if out_dir is not None else getattr(s, "out", None)
+    seen_ids = processed_video_ids(out_root)
+
+    today = datetime.now(timezone.utc).date()
+    cutoff_date = today - timedelta(days=days)
+    cutoff_ts = datetime.combine(cutoff_date, datetime.min.time(), tzinfo=timezone.utc).timestamp()
+
+    log.info(f"niche search: query={query!r}, window=last {days}d (since {cutoff_date}), "
+             f"lang={target_lang}, min_duration={min_duration}s")
+    skips: Counter[str] = Counter()
+    checked_ids = set(seen_ids)
+    match = None
+    for search_query in (query, f"{query} this week"):
+        if search_query != query:
+            log.info(f"niche search: no match from base query; retrying with {search_query!r}")
+        entries = search_niche(search_query, s, log, limit=search_limit)
+        candidates = _collect_flat_candidates(entries, checked_ids, cutoff_ts, min_duration, skips)
+        checked_ids.update(e.get("id") for e in entries if e.get("id"))
+        if candidates:
+            match = _inspect_niche_candidates(
+                candidates, s, log, cutoff_date, min_duration, target_lang, max_inspect, skips
+            )
+            if match:
+                break
+
+    if match:
+        inspected = match.pop("inspected")
+        log.info(f"niche found: '{match['title']}' ({match['id']}) by {match['channel']} | "
+                 f"{match['view_count']:,} views | uploaded {match['upload_date']} | "
+                 f"{match['duration']}s | lang={match['language']} | {match['url']}")
+        if skips:
+            log.info(f"niche filter summary: inspected={inspected}, skipped={dict(skips)}")
+        return match | {
+            "niche": query,
+            "niche_days": days,
+            "niche_language": target_lang,
+            "skipped": dict(skips),
+        }
+
+    log.error(f"niche search failed for {query!r}: skipped={dict(skips)}")
+    raise RuntimeError(
+        f"No eligible unseen YouTube video found for niche {query!r} "
+        f"(last {days} days, lang={target_lang}, duration>={min_duration}s; skipped={dict(skips)})."
+    )
 
 
 def fetch_captions(info: dict, s, log) -> tuple[list[dict], str | None]:

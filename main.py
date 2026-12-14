@@ -32,7 +32,7 @@ from utils.config import load_settings
 from utils.job import Job
 from utils.log import console
 from utils.progress import WEIGHTS, Pipeline, total_weight
-from utils.youtube import video_id, watch_url
+from utils.youtube import find_top_niche_video, video_id, watch_url
 
 log = logs.get("main")
 CLIP_STEPS = [("fetch", fetch.run), ("transcribe", transcribe.run), ("frame", frame.run),
@@ -57,23 +57,36 @@ def clips_to_download(value: str | None = None) -> int | None:
 def resolve_input(s):
     rows = excel.read_rows(s.excel)
     url = s.url
-    if not url:
-        if not rows:
-            raise SystemExit("No video given. Use --url <youtube link> or fill input_video.xlsx "
-                             "(columns: video_url, yt_account).")
+    niche_pick = None
+    if url:
+        if s.niche:
+            log.info("--url provided; ignoring niche setting")
+    elif s.niche:
+        try:
+            niche_pick = find_top_niche_video(s.niche, s, log, out_dir=s.out)
+        except (RuntimeError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
+        url = niche_pick["url"]
+    elif rows:
         url = rows[0]["video_url"]
         log.info(f"using first row of {s.excel}")
+    else:
+        raise SystemExit("No video given. Use --url <youtube link>, --niche <topic> (or NICHE in .env), "
+                         "or fill input_video.xlsx (columns: video_url, yt_account).")
     vid = video_id(url)
     account = s.yt_account or excel.find_account(rows, vid)
-    return url, vid, account
+    return url, vid, account, niche_pick
 
 
-def banner(s, vid, account, log_file):
+def banner(s, vid, account, log_file, niche_pick=None):
     clip_limit = clips_to_download()
     t = Table.grid(padding=(0, 2))
+    if niche_pick:
+        t.add_row("Niche", f"{niche_pick['niche']} (top in last {s.niche_days}d, {s.niche_language})")
     t.add_row("Video", watch_url(vid))
     t.add_row("YT account", account or "-")
-    t.add_row("Clips", f"{s.clips} x {s.min_sec:.0f}-{s.max_sec:.0f}s, layout {s.layout}")
+    clips_desc = ("All (full video, skip intro)" if s.all_clips else str(s.clips))
+    t.add_row("Clips", f"{clips_desc} x {s.min_sec:.0f}-{s.max_sec:.0f}s, layout {s.layout}")
     t.add_row("Clips to process", "All" if clip_limit is None else str(clip_limit))
     if s.split_start is not None:
         t.add_row("Split range", f"{s.split_start:.1f}-{s.split_end:.1f}s, target {s.split_duration}s")
@@ -110,22 +123,29 @@ def main():
         log.warning("SSL certificate checks are OFF (--insecure)")
     ffmpeg.check_installed()
 
-    url, vid, account = resolve_input(s)
+    url, vid, account, niche_pick = resolve_input(s)
     s.yt_account = account
-    banner(s, vid, account, log_file)
+    banner(s, vid, account, log_file, niche_pick=niche_pick)
 
     job = Job(settings=s, url=url, video_id=vid, folder=s.out / vid)
     if s.force:
         job.state.clear()
     vlog = logs.add_file_log(job.path("run.log"))
     log.info(f"run started for {vid} (settings: {s.model_dump_json(exclude={'subtitles'})})")
+    if niche_pick:
+        job.save(niche_pick, "niche_pick.json")
+        log.info(f"niche selected: '{niche_pick['title']}' ({vid}) | {niche_pick['view_count']:,} views | "
+                 f"saved {job.path('niche_pick.json')}")
     started = time.time()
     timings = defaultdict(float)
     results = []
 
     def save_results():
-        job.save({"video": url, "video_id": vid, "yt_account": account, "upload": s.upload,
-                  "clips": results, "timings": dict(timings)}, "results.json")
+        payload = {"video": url, "video_id": vid, "yt_account": account, "upload": s.upload,
+                   "clips": results, "timings": dict(timings)}
+        if niche_pick:
+            payload["niche"] = niche_pick
+        job.save(payload, "results.json")
 
     def timed(name, fn, *a):
         t = time.time()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -50,9 +51,13 @@ class Settings(BaseModel):
     url: Optional[str] = None
     excel: Path = Path("input_video.xlsx")
     yt_account: Optional[str] = None       # read from Excel, for reference only
+    niche: Optional[str] = None
+    niche_days: int = Field(7, ge=1, le=365)
+    niche_language: str = "en"
 
     # clips
     clips: int = Field(3, ge=1, le=10)
+    all_clips: bool = False
     min_sec: float = Field(20, ge=5)
     max_sec: float = Field(59, le=180)
     layout: Literal["auto", "single", "stacked", "wide"] = "auto"
@@ -144,8 +149,15 @@ def build_parser(standalone: bool = False) -> argparse.ArgumentParser:
         argument_default=S)
     p.add_argument("--url", help="YouTube video URL")
     p.add_argument("--excel", type=Path, help="input Excel (default input_video.xlsx)")
+    p.add_argument("--niche", help="YouTube niche/topic to auto-pick the top recent video")
+    p.add_argument("--niche-days", dest="niche_days", type=int,
+                   help="lookback window in days for niche search (default 7)")
+    p.add_argument("--niche-language", dest="niche_language",
+                   help="language filter for niche search (default en)")
     p.add_argument("--config", type=Path, default=Path("config.yaml"), help="settings file")
     p.add_argument("--clips", type=int, help="number of clips to make (default 3)")
+    p.add_argument("--all-clips", dest="all_clips", action="store_true",
+                   help="turn the full video (excluding intro) into clips")
     p.add_argument("--min-sec", dest="min_sec", type=float, help="min clip length (default 20)")
     p.add_argument("--max-sec", dest="max_sec", type=float, help="max clip length (default 59)")
     p.add_argument("--split-start", type=parse_timestamp, help="split range start (seconds, MM:SS, or HH:MM:SS)")
@@ -190,5 +202,28 @@ def load_settings(argv=None, standalone: bool = False) -> Settings:
     if cfg_path.exists():
         data = _flatten_yaml(yaml.safe_load(cfg_path.read_text(encoding="utf-8")))
     data = {k: v for k, v in data.items() if v is not None}
+
+    env_niche = os.getenv("NICHE", "").strip()
+    if env_niche:
+        data["niche"] = env_niche
+    env_days = os.getenv("NICHE_DAYS", "").strip()
+    if env_days:
+        try:
+            data["niche_days"] = int(env_days)
+        except ValueError as exc:
+            raise ValueError("NICHE_DAYS must be a positive integer") from exc
+    env_lang = os.getenv("NICHE_LANGUAGE", "").strip()
+    if env_lang:
+        data["niche_language"] = env_lang
+    clips_env = os.getenv("CLIPS_TO_DOWNLOAD", "All").strip().lower()
+    if clips_env == "all" and "clips" not in args and "split_start" not in args and "all_clips" not in data:
+        data["all_clips"] = True
+
     data.update(args)
+    if "clips" in args and "all_clips" not in args:
+        data["all_clips"] = False
+    if isinstance(data.get("niche"), str):
+        data["niche"] = data["niche"].strip() or None
+    if not env_lang and "niche_language" not in args and data.get("language"):
+        data["niche_language"] = str(data["language"]).strip()
     return Settings(**data)

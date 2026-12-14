@@ -69,9 +69,10 @@ If none of these keys is set, the free heuristic picks the clips. It works, but 
 
 ```powershell
 python main.py --url "https://youtu.be/k8W0Eb7sKss"
+python main.py --niche "AI news" --upload
 ```
 
-If you don't give `--url`, the script uses the **first row of `input_video.xlsx`**:
+If you don't give `--url`, the script checks `--niche` (or `NICHE` in `.env`) to automatically pick the most-viewed English long-form video (`>= 3 min`) from the last 7 days that isn't already in `data/`. Otherwise it uses the **first row of `input_video.xlsx`**:
 
 | video_url | yt_account |
 |---|---|
@@ -83,9 +84,13 @@ If you don't give `--url`, the script uses the **first row of `input_video.xlsx`
 | Option | Default | Meaning |
 |---|---|---|
 | `--url` | – | YouTube link |
+| `--niche` / `NICHE` in `.env` | – | search YouTube for the top recent unseen English video (`>= 3 min`) in this niche |
+| `--niche-days` / `NICHE_DAYS` | 7 | lookback window in days for niche search |
+| `--niche-language` / `NICHE_LANGUAGE` | en | required video language for niche search (`any` disables) |
 | `--excel` | `input_video.xlsx` | input Excel file |
-| `--clips` | 3 | number of clips |
-| `CLIPS_TO_DOWNLOAD` in `.env` | `All` | clips to download and process this run; set a positive number to process only the first N clips |
+| `--clips` | 3 | number of highlight clips to make (overrides `CLIPS_TO_DOWNLOAD=All` full-video split) |
+| `--all-clips` | – | turn the entire video (excluding opening intro) into clips |
+| `CLIPS_TO_DOWNLOAD` in `.env` | `All` | `All` splits the whole video (skipping the intro) into clips; a positive integer processes only the first N highlight clips |
 | `--min-sec` / `--max-sec` | 20 / 59 | allowed clip length |
 | `--split-start` / `--split-end` | – | split this source range into consecutive clips; accepts seconds, `MM:SS`, or `HH:MM:SS` |
 | `--split-duration` | 60 | target duration for split mode: `30` or `60` seconds |
@@ -120,9 +125,10 @@ to choose natural endings. Those clips target the requested duration with about
 remainder is merged into the preceding clip. The existing per-clip fetch,
 transcription, framing, and rendering steps are reused. AI-based splitting
 requires a transcript and a working Claude or Gemini API key.
-Set `CLIPS_TO_DOWNLOAD=2` in `.env` to process only the first two clips in
-chronological order; set it to `All` to process every planned clip. The default
-is `All`.
+Set `CLIPS_TO_DOWNLOAD=2` in `.env` to pick highlights and process only the first two clips in
+chronological order; set it to `All` (the default) to split the entire video
+(avoiding only the opening intro) into contiguous Shorts clips. Pass `--clips N`
+on the command line if you want a specific number of highlight picks instead.
 
 With `layout: auto`, the clipper matches YouTube title, description, and tags to
 podcast, gaming, reaction, tutorial, interview, single-person, or presentation
@@ -152,6 +158,7 @@ python main.py --url "https://youtu.be/ID" --layout stacked          # podcast /
 python main.py --url "https://youtu.be/ID" --ai gemini --whisper-model base
 python main.py --url "https://youtu.be/ID" --ai groq
 python main.py --url "https://youtu.be/ID" --upload --privacy unlisted
+python main.py --niche "tech news" --upload
 ```
 
 ### Run a single step (for testing or re-doing one part)

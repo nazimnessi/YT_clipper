@@ -47,6 +47,16 @@ class SplitCut(BaseModel):
     reason: str = ""
 
 
+class IntroDetection(BaseModel):
+    intro_end: float = 0.0
+    reason: str = ""
+
+
+class ClipTitle(BaseModel):
+    index: int
+    title: str = ""
+
+
 PASS1 = """You are an expert short-form video editor who finds viral YouTube Shorts inside long videos.
 
 Video: "{title}" by {channel} ({minutes:.0f} min)
@@ -92,6 +102,27 @@ Return ONLY a JSON array:
 
 TRANSCRIPT (lines include source timestamps):
 {transcript}"""
+
+INTRO_PROMPT = """Identify where the opening intro / channel welcome / hook / sponsor / music opener ends and the main video content starts.
+Video: "{title}" by {channel}
+Chapters: {chapters}
+
+Transcript from the first {window:.0f} seconds:
+{transcript}
+
+Rules:
+- Return intro_end = 0 if the video begins directly with the main content (no intro).
+- Otherwise return intro_end (in seconds, <= {window:.0f}) at the exact boundary where the intro finishes and the main topic begins.
+- Never classify main content as intro.
+Return ONLY JSON: {{"intro_end": <seconds>, "reason": "<short reason>"}}"""
+
+TITLE_BATCH_PROMPT = """Write catchy, concise YouTube Shorts titles (max 70 chars each, no hashtags, in the clip's spoken language) for these consecutive clips from "{vtitle}".
+
+Return ONLY a JSON array:
+[{{"index": <index>, "title": "<short title>"}}]
+
+CLIPS:
+{clips}"""
 
 
 # ---------------------------------------------------------------- signals
@@ -346,6 +377,229 @@ def _split_range(job, info: dict, segs: list[dict]) -> list[dict]:
     return clips
 
 
+# ---------------------------------------------------------------- full-video split (all_clips)
+INTRO_CHAPTER_RE = re.compile(
+    r"\b(intro(?:duction)?|opening|welcome|hook|teaser|cold\s*open|preview|recap|preface|sponsor|disclaimer)\b",
+    re.I,
+)
+INTRO_CUE_RE = re.compile(
+    r"\b(let'?s\s+get\s+started|let'?s\s+dive\s+in|let'?s\s+jump\s+(?:right\s+)?in|without\s+further\s+ado|let'?s\s+begin)\b",
+    re.I,
+)
+NON_SPEECH_RE = re.compile(r"^[\[\(].*[\]\)]$")
+
+
+def _snap_intro_boundary(segs: list[dict], raw_end: float, max_intro: float) -> float:
+    if raw_end <= 0:
+        return 0.0
+    end = min(float(raw_end), max_intro)
+    after = [sg["start"] for sg in segs if end - 1.5 <= sg["start"] <= end + 3.0]
+    if after:
+        return round(min(after, key=lambda t: abs(t - end)), 2)
+    return round(end, 2)
+
+
+def detect_intro_end(info: dict, segs: list[dict], s) -> tuple[float, str]:
+    """Return (intro_end_seconds, reason) so only the opening intro is skipped."""
+    duration = float(info.get("duration") or (segs[-1]["end"] if segs else 0) or 0)
+    if duration <= 0:
+        return 0.0, "empty video"
+    max_intro = min(duration * 0.30, 180.0)
+    if max_intro < 2.0:
+        return 0.0, "video too short for intro skip"
+
+    chapters = sorted(
+        (c for c in (info.get("chapters") or []) if isinstance(c.get("start_time"), (int, float))),
+        key=lambda c: c["start_time"],
+    )
+    if len(chapters) >= 2 and chapters[0]["start_time"] <= 10.0:
+        first_title = str(chapters[0].get("title") or "").strip()
+        if INTRO_CHAPTER_RE.search(first_title):
+            chap_end = float(chapters[0].get("end_time") or chapters[1].get("start_time") or 0)
+            if 0 < chap_end <= max_intro and duration - chap_end >= s.min_sec * 0.8:
+                return _snap_intro_boundary(segs, chap_end, max_intro), f"chapter '{first_title}'"
+
+    early = [sg for sg in segs if sg["start"] < max_intro]
+    if s.ai != "heuristic" and early:
+        chap_txt = "; ".join(f"{c.get('start_time', 0):.0f}s {c.get('title', '')}" for c in chapters[:15]) or "none"
+        try:
+            res, provider = ask_json(
+                INTRO_PROMPT.format(
+                    title=info.get("title", ""),
+                    channel=info.get("channel", ""),
+                    chapters=chap_txt,
+                    window=max_intro,
+                    transcript=transcript_text(early),
+                ),
+                IntroDetection,
+                s,
+                log,
+                what="detect intro end",
+                max_tokens=300,
+            )
+            if 2.0 <= res.intro_end <= max_intro and duration - res.intro_end >= s.min_sec * 0.8:
+                snapped = _snap_intro_boundary(segs, res.intro_end, max_intro)
+                return snapped, f"AI ({provider}): {res.reason or 'intro detected'}"
+            return 0.0, f"AI ({provider}): no intro"
+        except Exception as exc:  # noqa: BLE001 - fall back to heuristic
+            log.warning(f"intro detection AI fallback ({type(exc).__name__}): using heuristic")
+
+    # Heuristic: skip leading [Music]/[Applause] tags or explicit "let's get started" cue
+    non_speech_end = 0.0
+    for sg in early:
+        if sg["start"] <= 45.0 and NON_SPEECH_RE.match(sg["text"].strip()):
+            non_speech_end = sg["end"]
+        else:
+            break
+    for sg in early:
+        if sg["end"] <= min(max_intro, 90.0) and INTRO_CUE_RE.search(sg["text"]):
+            if duration - sg["end"] >= s.min_sec * 0.8:
+                return _snap_intro_boundary(segs, sg["end"], max_intro), "heuristic intro cue"
+    if non_speech_end >= 2.0 and duration - non_speech_end >= s.min_sec * 0.8:
+        return _snap_intro_boundary(segs, non_speech_end, max_intro), "leading non-speech intro"
+    return 0.0, "none detected"
+
+
+def _break_points(segs: list[dict], start: float, end: float) -> list[tuple[float, float]]:
+    """Return sorted [(time, naturalness_bonus)] break points within (start, end)."""
+    points: dict[float, float] = {}
+    for i, sg in enumerate(segs):
+        t = round(float(sg["end"]), 2)
+        if not (start < t < end):
+            continue
+        bonus = 0.5
+        if str(sg.get("text") or "").strip().endswith((".", "?", "!")):
+            bonus += 2.0
+        if i + 1 < len(segs) and float(segs[i + 1]["start"]) - t >= 0.4:
+            bonus += 1.5
+        points[t] = max(points.get(t, 0.0), bonus)
+    return sorted(points.items())
+
+
+def _partition_segments(segs: list[dict], start: float, end: float,
+                        min_len: float, max_len: float, target: float) -> list[tuple[float, float]]:
+    """Split [start, end] contiguously into clips bounded by [min_len, max_len] (when possible)."""
+    if end <= start:
+        return []
+    if end - start <= max_len:
+        return [(round(start, 2), round(end, 2))]
+
+    breaks = _break_points(segs, start, end)
+    ranges: list[tuple[float, float]] = []
+    cursor = start
+
+    while end - cursor > max_len:
+        remaining = end - cursor
+        hi = cursor + max_len
+        if remaining <= max_len + min_len:
+            hi = min(hi, end - min_len)
+        lo = min(cursor + min_len, hi)
+
+        cands = [(t, bonus) for t, bonus in breaks if lo <= t <= hi]
+        if cands:
+            cut, _ = max(cands, key=lambda item: item[1] - abs((item[0] - cursor) - target) / 10.0)
+        else:
+            ideal = cursor + target if remaining > max_len + min_len else (cursor + end) / 2.0
+            cut = min(max(ideal, lo), hi)
+        ranges.append((round(cursor, 2), round(cut, 2)))
+        cursor = round(cut, 2)
+
+    if end > cursor:
+        ranges.append((round(cursor, 2), round(end, 2)))
+    return ranges
+
+
+def _title_all_clips(clips: list[dict], info: dict, segs: list[dict], s) -> str:
+    """Populate AI titles in batches when AI is enabled; falls back to transcript opening text."""
+    if s.ai == "heuristic" or not clips:
+        return "full-video (transcript)"
+    providers: list[str] = []
+    batch_size = 25
+    for offset in range(0, len(clips), batch_size):
+        batch = clips[offset:offset + batch_size]
+        listing = "\n\n".join(
+            f"index {c['index']}: {text_between(segs, c['start'], c['end'])[:400]}"
+            for c in batch
+        )
+        try:
+            titles, provider = ask_json(
+                TITLE_BATCH_PROMPT.format(vtitle=info.get("title", ""), clips=listing),
+                List[ClipTitle],
+                s,
+                log,
+                what=f"title full-video clips {batch[0]['index']}-{batch[-1]['index']}",
+                max_tokens=1500,
+            )
+            by_idx = {t.index: t.title.strip() for t in titles if t.title.strip()}
+            for c in batch:
+                if c["index"] in by_idx:
+                    c["title"] = by_idx[c["index"]][:70]
+            if provider not in providers:
+                providers.append(provider)
+        except Exception as exc:  # noqa: BLE001 - keep transcript titles if AI fails
+            log.warning(f"batch clip titling failed ({type(exc).__name__}) - keeping transcript titles")
+    return "+".join(providers) if providers else "full-video (transcript)"
+
+
+def split_full_video(job, info: dict, segs: list[dict]) -> list[dict]:
+    """Split the entire video (avoiding the opening intro) into contiguous Shorts clips."""
+    s = job.settings
+    duration = float(info.get("duration") or (segs[-1]["end"] if segs else 0) or 0)
+    if duration <= 0:
+        raise RuntimeError("video duration is unknown - cannot split full video")
+
+    with job.pipe.step("highlight", "splitting full video", total=3) as step:
+        intro_end, intro_reason = detect_intro_end(info, segs, s)
+        start = intro_end
+        if duration - start < s.min_sec * 0.8:
+            if start > 0 and duration >= s.min_sec * 0.8:
+                log.warning(f"skipping intro ({intro_end:.1f}s) leaves too little video; starting at 0.0s")
+                start = 0.0
+                intro_reason = "kept full video (too short after intro)"
+            else:
+                raise RuntimeError("video too short for the configured min_sec")
+
+        if start > 0:
+            log.info(f"skipping intro: 0.0-{start:.1f}s ({intro_reason})")
+        else:
+            log.info(f"no intro skipped ({intro_reason}); starting at 0.0s")
+
+        step.update(completed=1, label="segmenting video")
+        min_len, max_len = float(s.min_sec), float(s.max_sec)
+        target = min(max_len, max(min_len, float(s.split_duration) - 5.0))
+        ranges = _partition_segments(segs, start, duration, min_len, max_len, target)
+        if not ranges:
+            raise RuntimeError("could not build any clips from video")
+
+        clips = []
+        for idx, (a, b) in enumerate(ranges, 1):
+            fallback_title = text_between(segs, a, b)[:70] or f"Part {idx}"
+            clips.append({
+                "index": idx,
+                "start": a,
+                "end": b,
+                "title": fallback_title,
+                "score": 0,
+                "reason": "Full video segment (intro skipped)" if start > 0 else "Full video segment",
+                "picked_by": "full-video",
+                "split_range": True,
+                "all_clips": True,
+            })
+
+        step.update(completed=2, label="naming clips")
+        picked_by = _title_all_clips(clips, info, segs, s)
+        for c in clips:
+            c["picked_by"] = picked_by
+        step.update(completed=3)
+
+    for c in clips:
+        log.info(f"clip {c['index']}: {c['start']:.1f}-{c['end']:.1f}s ({c['end'] - c['start']:.0f}s) "
+                 f"[{c['picked_by']}] \"{c['title']}\"")
+    job.save(clips, "highlights.json")
+    job.state.mark("highlight", clips=len(clips), mode="all_clips", intro_end=start, intro_reason=intro_reason)
+    return clips
+
+
 # ---------------------------------------------------------------- clean-up
 def fit_and_dedupe(cands, segs, duration, s, n) -> list[dict]:
     starts = [x["start"] for x in segs] or [0.0]
@@ -454,8 +708,19 @@ def run(job) -> list[dict]:
         if chapter_clips is None and not segs:
             raise RuntimeError("no transcript available - cannot split the selected range")
         return _split_range(job, info, segs)
+    if getattr(s, "all_clips", False):
+        state = job.state.data.get("highlight", {})
+        if job.should_skip("highlight") and state.get("mode") == "all_clips" and job.clips():
+            log.info("full-video clips already planned - skipping")
+            with job.pipe.step("highlight", "(cached)"):
+                return job.clips()
+        info = job.load("info.json")
+        segs = job.load("captions.json", default=[])
+        if not segs and not info.get("duration"):
+            raise RuntimeError("no transcript or duration available - cannot split full video")
+        return split_full_video(job, info, segs)
     if (job.should_skip("highlight") and job.clips()
-            and job.state.data.get("highlight", {}).get("mode") not in {"split_range", "split_chapters"}):
+            and job.state.data.get("highlight", {}).get("mode") not in {"split_range", "split_chapters", "all_clips"}):
         log.info("highlights already chosen - skipping")
         with job.pipe.step("highlight", "(cached)"):
             return job.clips()

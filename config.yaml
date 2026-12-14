@@ -3,6 +3,9 @@
 
 input:
   excel: input_video.xlsx # optional: columns video_url | yt_account
+  niche: # optional: e.g. "AI news" (or set NICHE in .env / --niche)
+  niche_days: 7 # lookback window in days for niche mode
+  niche_language: en # language filter for niche mode (default en)
 
 clips:
   clips: 3 # how many clips to make
