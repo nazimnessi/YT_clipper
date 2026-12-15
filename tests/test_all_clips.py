@@ -1,4 +1,3 @@
-import json
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -7,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import highlight
-from highlight import ClipTitle, IntroDetection, _partition_segments, detect_intro_end, split_full_video
+from highlight import ClipTitle, IntroDetection, _partition_segments, detect_intro_end
 from utils.config import load_settings
 from utils.state import State
 

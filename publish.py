@@ -18,6 +18,8 @@ log = logs.get("publish")
 
 
 class Meta(BaseModel):
+    """Generated YouTube Shorts title, description, and tags."""
+
     title: str
     description: str
     tags: List[str] = []
@@ -32,22 +34,38 @@ Return ONLY JSON: {{"title": "<max 70 chars, hooky, no hashtags>",
 "description": "<2-3 short lines in the clip's language, no links>", "tags": ["<5-10 tags>"]}}"""
 
 
-def make_metadata(job, clip, meta, s) -> dict:
+def make_metadata(job, clip: dict, meta: dict, s) -> dict:
+    """Generate Shorts title, description, and tags with creator attribution."""
     info = job.load("info.json", default={})
     text = " ".join(w["w"] for w in meta.get("words", []))[:2500]
     try:
-        m, provider = ask_json(PROMPT.format(vtitle=info.get("title", ""), channel=info.get("channel", ""),
-                                             title=clip["title"], text=text), Meta, s, log, what="write metadata",
-                               max_tokens=800)
+        m, provider = ask_json(
+            PROMPT.format(
+                vtitle=info.get("title", ""),
+                channel=info.get("channel", ""),
+                title=clip["title"],
+                text=text,
+            ),
+            Meta,
+            s,
+            log,
+            what="write metadata",
+            max_tokens=800,
+        )
         title, desc, tags = m.title, m.description, m.tags
     except AIUnavailable:
         title, desc, tags, provider = clip["title"], "", [], "none"
     credit = f"\n\nOriginal video: {info.get('webpage_url') or job.url}\nCredit: {info.get('channel', '')}"
-    return {"title": f"{title[:90]} #Shorts", "description": f"{desc}{credit}\n\n#Shorts",
-            "tags": ["shorts", *tags, info.get("channel") or ""], "meta_by": provider}
+    return {
+        "title": f"{title[:90]} #Shorts",
+        "description": f"{desc}{credit}\n\n#Shorts",
+        "tags": ["shorts", *tags, info.get("channel") or ""],
+        "meta_by": provider,
+    }
 
 
-def run(job, clip: dict):
+def run(job, clip: dict) -> None:
+    """Upload a rendered clip to YouTube when `--upload` is enabled."""
     s, n = job.settings, clip["index"]
     key = f"clip_{n}.publish"
     if not s.upload:

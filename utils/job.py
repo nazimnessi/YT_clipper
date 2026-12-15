@@ -10,6 +10,8 @@ from utils.state import State
 
 @dataclass
 class Job:
+    """State and artifact container for a single video job."""
+
     settings: object
     url: str
     video_id: str

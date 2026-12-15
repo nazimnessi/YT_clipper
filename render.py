@@ -33,46 +33,71 @@ def _esc(t: str) -> str:
     return t.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
 
 
-def group_words(words, per_line: int, pause: float = 0.6) -> list[list[dict]]:
+def group_words(words: list[dict], per_line: int, pause: float = 0.6) -> list[list[dict]]:
+    """Group timed words into subtitle lines on punctuation or pauses."""
     groups, cur = [], []
     for i, w in enumerate(words):
         cur.append(w)
         nxt = words[i + 1] if i + 1 < len(words) else None
-        if (len(cur) >= per_line or w["w"].endswith((".", "?", "!", ",")) or nxt is None
-                or nxt["s"] - w["e"] > pause):
+        if (
+            len(cur) >= per_line
+            or w["w"].endswith((".", "?", "!", ","))
+            or nxt is None
+            or nxt["s"] - w["e"] > pause
+        ):
             groups.append(cur)
             cur = []
     return groups
 
 
-def layout_at(segments, t) -> str:
+def layout_at(segments: list[dict], t: float) -> str:
+    """Return the framing layout active at relative timestamp `t`."""
     for sg in segments:
         if sg["start"] <= t < sg["end"]:
             return sg["layout"]
     return segments[-1]["layout"] if segments else "single"
 
 
-def build_ass(words, segments, title, s, duration) -> str:
+def _ass_header(st) -> str:
+    style_fields = (
+        "Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, "
+        "Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
+    )
+    sub_style = (
+        f"Style: Sub,{st.font},{st.font_size},{st.text_color},{st.text_color},"
+        f"&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{st.outline},2,2,60,60,0,1"
+    )
+    hook_style = (
+        f"Style: Hook,{st.font},66,&H00FFFFFF,&H00FFFFFF,&H30000000,&H30000000,"
+        "-1,0,0,0,100,100,0,0,3,18,0,8,90,90,0,1"
+    )
+    return (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {W_OUT}\n"
+        f"PlayResY: {H_OUT}\n"
+        "WrapStyle: 0\n"
+        "ScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        f"Format: {style_fields}\n"
+        f"{sub_style}\n"
+        f"{hook_style}\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+
+def build_ass(words: list[dict], segments: list[dict], title: str, s, duration: float) -> str:
+    """Build an ASS subtitle script with hook title and per-word karaoke highlight."""
     st = s.subtitles
-    header = f"""[Script Info]
-ScriptType: v4.00+
-PlayResX: {W_OUT}
-PlayResY: {H_OUT}
-WrapStyle: 0
-ScaledBorderAndShadow: yes
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Sub,{st.font},{st.font_size},{st.text_color},{st.text_color},&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{st.outline},2,2,60,60,0,1
-Style: Hook,{st.font},66,&H00FFFFFF,&H00FFFFFF,&H30000000,&H30000000,-1,0,0,0,100,100,0,0,3,18,0,8,90,90,0,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
+    header = _ass_header(st)
     lines = []
     if s.hook_title and title:
-        lines.append(f"Dialogue: 1,{_ts(0)},{_ts(min(s.hook_seconds, duration))},Hook,,0,0,0,,"
-                     f"{{\\an8\\pos({W_OUT // 2},170)\\fad(150,250)}}{_esc(title)}")
+        lines.append(
+            f"Dialogue: 1,{_ts(0)},{_ts(min(s.hook_seconds, duration))},Hook,,0,0,0,,"
+            f"{{\\an8\\pos({W_OUT // 2},170)\\fad(150,250)}}{_esc(title)}"
+        )
     groups = group_words(words, st.words_per_line)
     for gi, g in enumerate(groups):
         nxt_start = groups[gi + 1][0]["s"] if gi + 1 < len(groups) else None
@@ -86,8 +111,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             end = min(max(end, cur["s"] + 0.05), duration)
             if cur["s"] >= duration:
                 continue
-            pos = (f"\\an5\\pos({W_OUT // 2},{H_OUT // 2})" if layout_at(segments, cur["s"]) == "stacked"
-                   else f"\\an2\\pos({W_OUT // 2},{int(H_OUT * 0.76)})")
+            pos = (
+                f"\\an5\\pos({W_OUT // 2},{H_OUT // 2})"
+                if layout_at(segments, cur["s"]) == "stacked"
+                else f"\\an2\\pos({W_OUT // 2},{int(H_OUT * 0.76)})"
+            )
             parts = []
             for k, w in enumerate(g):
                 txt = _esc(w["w"].upper() if st.uppercase else w["w"])
@@ -121,56 +149,83 @@ def _even_crop(crop, source_width: int | None, source_height: int | None):
     return x, y, w, h
 
 
-def layout_filter(i: int, sg: dict, t0: float, source_width: int | None = None,
-                  source_height: int | None = None) -> str:
+def _composed_layout_filter(
+    i: int,
+    head: str,
+    a: float,
+    b: float,
+    regions: list[dict],
+    source_width: int | None,
+    source_height: int | None,
+) -> str:
+    branches = f"{head},split={len(regions)}" + "".join(f"[r{i}_{j}]" for j in range(len(regions)))
+    base = f"color=c=black:s={W_OUT}x{H_OUT}:r=30:d={b - a:.3f}[canvas{i}]"
+    parts = [branches, base]
+    current = f"[canvas{i}]"
+    for j, region in enumerate(regions):
+        x, y, cw, ch = _even_crop(region["crop"], source_width, source_height)
+        rx = round(region["x"] * W_OUT)
+        ry = round(region["y"] * H_OUT)
+        rw = max(2, round(region["width"] * W_OUT / 2) * 2)
+        rh = max(2, round(region["height"] * H_OUT / 2) * 2)
+        parts.append(
+            f"[r{i}_{j}]crop={cw}:{ch}:{x}:{y},"
+            f"scale={rw}:{rh}:force_original_aspect_ratio=increase,"
+            f"crop={rw}:{rh},setsar=1[region{i}_{j}]"
+        )
+        target = f"[composed{i}_{j}]"
+        parts.append(f"{current}[region{i}_{j}]overlay={rx}:{ry}:shortest=1{target}")
+        current = target
+    parts.append(f"{current}format=yuv420p[s{i}]")
+    return ";".join(parts)
+
+
+def layout_filter(
+    i: int,
+    sg: dict,
+    t0: float,
+    source_width: int | None = None,
+    source_height: int | None = None,
+) -> str:
+    """Build the ffmpeg filter segment transforming shot `i` into 1080x1920 `[s{i}]`."""
     a, b = t0 + sg["start"], t0 + sg["end"]
     head = f"[v{i}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS"
     composition = sg.get("composition")
     if composition:
-        regions = composition["regions"]
-        branches = (f"{head},split={len(regions)}" +
-                    "".join(f"[r{i}_{j}]" for j in range(len(regions))))
-        base = f"color=c=black:s={W_OUT}x{H_OUT}:r=30:d={b - a:.3f}[canvas{i}]"
-        parts = [branches, base]
-        current = f"[canvas{i}]"
-        for j, region in enumerate(regions):
-            x, y, cw, ch = _even_crop(region["crop"], source_width, source_height)
-            rx = round(region["x"] * W_OUT)
-            ry = round(region["y"] * H_OUT)
-            rw = max(2, round(region["width"] * W_OUT / 2) * 2)
-            rh = max(2, round(region["height"] * H_OUT / 2) * 2)
-            parts.append(
-                f"[r{i}_{j}]crop={cw}:{ch}:{x}:{y},"
-                f"scale={rw}:{rh}:force_original_aspect_ratio=increase,"
-                f"crop={rw}:{rh},setsar=1[region{i}_{j}]"
-            )
-            target = f"[composed{i}_{j}]"
-            parts.append(
-                f"{current}[region{i}_{j}]overlay={rx}:{ry}:shortest=1{target}"
-            )
-            current = target
-        parts.append(f"{current}format=yuv420p[s{i}]")
-        return ";".join(parts)
+        return _composed_layout_filter(i, head, a, b, composition["regions"], source_width, source_height)
     lay = sg["layout"]
     if lay == "single":
         return f"{head},{_crop(sg['crops'][0])},scale={W_OUT}:{H_OUT},setsar=1,format=yuv420p[s{i}]"
     if lay == "stacked":
         top, bot = sg["crops"]
         half = H_OUT // 2
-        return (f"{head},split=2[t{i}][b{i}];"
-                f"[t{i}]{_crop(top)},scale={W_OUT}:{half},setsar=1[tt{i}];"
-                f"[b{i}]{_crop(bot)},scale={W_OUT}:{half},setsar=1[bb{i}];"
-                f"[tt{i}][bb{i}]vstack=inputs=2,format=yuv420p[s{i}]")
+        return (
+            f"{head},split=2[t{i}][b{i}];"
+            f"[t{i}]{_crop(top)},scale={W_OUT}:{half},setsar=1[tt{i}];"
+            f"[b{i}]{_crop(bot)},scale={W_OUT}:{half},setsar=1[bb{i}];"
+            f"[tt{i}][bb{i}]vstack=inputs=2,format=yuv420p[s{i}]"
+        )
     # wide: full frame over blurred, zoomed copy of itself
-    return (f"{head},split=2[bg{i}][fg{i}];"
-            f"[bg{i}]scale={W_OUT}:{H_OUT}:force_original_aspect_ratio=increase,crop={W_OUT}:{H_OUT},"
-            f"gblur=sigma=40,eq=brightness=-0.08[bgb{i}];"
-            f"[fg{i}]scale={W_OUT}:{H_OUT}:force_original_aspect_ratio=decrease,setsar=1[fgs{i}];"
-            f"[bgb{i}][fgs{i}]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[s{i}]")
+    return (
+        f"{head},split=2[bg{i}][fg{i}];"
+        f"[bg{i}]scale={W_OUT}:{H_OUT}:force_original_aspect_ratio=increase,crop={W_OUT}:{H_OUT},"
+        f"gblur=sigma=40,eq=brightness=-0.08[bgb{i}];"
+        f"[fg{i}]scale={W_OUT}:{H_OUT}:force_original_aspect_ratio=decrease,setsar=1[fgs{i}];"
+        f"[bgb{i}][fgs{i}]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[s{i}]"
+    )
 
 
-def build_filter(segments, t0, t1, has_audio: bool, loudnorm: bool, ass_name: str | None,
-                 source_width: int | None = None, source_height: int | None = None) -> str:
+def build_filter(
+    segments: list[dict],
+    t0: float,
+    t1: float,
+    has_audio: bool,
+    loudnorm: bool,
+    ass_name: str | None,
+    source_width: int | None = None,
+    source_height: int | None = None,
+) -> str:
+    """Build the complete ffmpeg `-filter_complex` graph for a clip."""
     k = len(segments)
     parts = [f"[0:v]split={k}" + "".join(f"[v{i}]" for i in range(k)) if k > 1 else "[0:v]null[v0]"]
     parts += [layout_filter(i, sg, t0, source_width, source_height)
@@ -188,6 +243,7 @@ def build_filter(segments, t0, t1, has_audio: bool, loudnorm: bool, ass_name: st
 
 
 def safe_name(title: str) -> str:
+    """Sanitize a clip title into a filesystem-safe filename prefix."""
     t = re.sub(r"[^\w\- ]", "", title, flags=re.UNICODE).strip()
     return re.sub(r"\s+", "_", t)[:60] or "clip"
 
@@ -207,7 +263,8 @@ def _render_key(frame: dict, clip: dict, s) -> str:
     return hashlib.sha1(encoded).hexdigest()
 
 
-def run(job, clip: dict):
+def run(job, clip: dict) -> None:
+    """Render the final 1080x1920 MP4 clip with subtitles and normalized audio."""
     s, n = job.settings, clip["index"]
     key = f"clip_{n}.render"
     cdir = job.clip_dir(n)

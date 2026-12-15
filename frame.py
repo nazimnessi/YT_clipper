@@ -18,9 +18,9 @@ from collections import Counter
 import cv2
 
 from utils import log as logs
+from utils import video_layout as video_layouts
 from utils.faces import FaceDetector
 from utils.progress import clip_label
-from utils import video_layout as video_layouts
 
 log = logs.get("frame")
 SAMPLE_FPS = 4          # frames per second examined for scene cuts
@@ -52,7 +52,8 @@ def _clamp(v, lo, hi):
 
 
 # ---------------------------------------------------------------- layout maths (pure functions)
-def single_crop(cx, W, H) -> list[int]:
+def single_crop(cx: float, W: int, H: int) -> list[int]:
+    """Compute a 9:16 crop centred horizontally around `cx`."""
     cw = min(_even(H * 9 / 16), _even(W))
     x = _clamp(cx - cw / 2, 0, W - cw)
     return [_even(x), 0, cw, _even(H)]
@@ -76,6 +77,24 @@ def _centre(f):
     return x + w / 2, y + h / 2, h
 
 
+def _two_people_stats(faces: list[list]):
+    pairs = [sorted(f, key=lambda z: z[0])[:2] if len(f) >= 2 else None for f in faces]
+    pairs = [p for p in pairs if p]
+    if not pairs:
+        return None
+    left_pts = [_centre(p[0]) for p in pairs]
+    right_pts = [_centre(p[1]) for p in pairs]
+    left = tuple(statistics.median(v[i] for v in left_pts) for i in range(3))
+    right = tuple(statistics.median(v[i] for v in right_pts) for i in range(3))
+    span = statistics.median(p[1][0] + p[1][2] - p[0][0] for p in pairs)
+    return left, right, span
+
+
+def _one_person_cx(faces: list[list], width: int) -> float:
+    cs = [_centre(max(f, key=lambda z: z[2] * z[3]))[0] for f in faces if f]
+    return statistics.median(cs) if cs else width / 2
+
+
 def decide(samples: list[list], W: int, H: int, forced: str = "auto", detector_ok: bool = True) -> dict:
     """samples: list of face lists [(x,y,w,h,score),...] for one shot. Returns {layout, crops}."""
     faces = [[f for f in s if f[3] >= MIN_FACE_H * H and f[4] >= 0.6] for s in samples]
@@ -83,45 +102,25 @@ def decide(samples: list[list], W: int, H: int, forced: str = "auto", detector_o
     n = counts.most_common(1)[0][0] if counts else 0
     vertical_source = W / H <= 9 / 16 + 0.02
 
-    def two_people():
-        pairs = [sorted(f, key=lambda z: z[0])[:2] if len(f) >= 2 else None for f in faces]
-        pairs = [p for p in pairs if p]
-        if not pairs:
-            return None
-        L = [_centre(p[0]) for p in pairs]
-        R = [_centre(p[1]) for p in pairs]
-        left = tuple(statistics.median(v[i] for v in L) for i in range(3))
-        right = tuple(statistics.median(v[i] for v in R) for i in range(3))
-        span = statistics.median(p[1][0] + p[1][2] - p[0][0] for p in pairs)
-        return left, right, span
-
-    def one_person_cx():
-        cs = [_centre(max(f, key=lambda z: z[2] * z[3]))[0] for f in faces if f]
-        return statistics.median(cs) if cs else W / 2
-
     if forced in ("wide", "stacked", "single") and vertical_source:
         log.warning(f"forced {forced} layout on a vertical source")
 
     if forced == "wide":
         return {"layout": "wide", "crops": []}
     if forced == "stacked":
-        tp = two_people()
+        tp = _two_people_stats(faces)
         if tp:
             return {"layout": "stacked", "crops": stacked_crops(tp[0], tp[1], W, H)}
         # no 2 faces found: assume a left/right split screen
         return {"layout": "stacked", "crops": stacked_crops((W / 4, H / 2, 0), (3 * W / 4, H / 2, 0), W, H)}
-
     if forced == "single":
-        return {"layout": "single", "crops": [single_crop(one_person_cx(), W, H)]}
+        return {"layout": "single", "crops": [single_crop(_one_person_cx(faces, W), W, H)]}
 
-    # auto
-    if vertical_source:
-        return {"layout": "wide", "crops": []}
-    if not detector_ok or n == 0 or n >= 3:
+    if vertical_source or not detector_ok or n == 0 or n >= 3:
         return {"layout": "wide", "crops": []}
     if n == 1:
-        return {"layout": "single", "crops": [single_crop(one_person_cx(), W, H)]}
-    left, right, span = two_people()
+        return {"layout": "single", "crops": [single_crop(_one_person_cx(faces, W), W, H)]}
+    left, right, span = _two_people_stats(faces)
     if span <= H * 9 / 16 * 0.9:  # both fit in one vertical crop
         return {"layout": "single", "crops": [single_crop((left[0] + right[0]) / 2, W, H)]}
     return {"layout": "stacked", "crops": stacked_crops(left, right, W, H)}
@@ -147,43 +146,45 @@ def build_segments(shots, W, H, forced, detector_ok) -> list[dict]:
     return segs
 
 
-def build_video_segments(shots, W, H, video_type, detector_ok) -> list[dict]:
+def _resolve_shot_composition(video_type: str, faces: list, width: int, height: int) -> tuple[str, str, list[dict]]:
+    selected_type = video_type
+    layout_name = video_layouts.choose_layout(video_type, len(faces))
+    if layout_name is None:
+        selected_type = "general"
+        layout_name = video_layouts.LAYOUTS["general"]["default_layout"]
+    regions = video_layouts.compose_regions(selected_type, layout_name, faces, width, height)
+    if regions is None:
+        selected_type = "general"
+        layout_name = video_layouts.LAYOUTS["general"]["default_layout"]
+        regions = video_layouts.compose_regions(selected_type, layout_name, faces, width, height)
+    if regions is None:
+        regions = [{
+            "source": "main_video",
+            "x": 0,
+            "y": 0,
+            "width": 1,
+            "height": 1,
+            "crop": video_layouts._cover_crop(width, height, 1080 / 1920),
+            "element_id": "main_video",
+        }]
+    return selected_type, layout_name, regions
+
+
+def build_video_segments(shots, W: int, H: int, video_type: str, detector_ok: bool) -> list[dict]:
     """Build per-shot normalized compositions, independently cropping each detected element."""
+    stacked_names = {
+        "two_person_vertical",
+        "interviewer_guest",
+        "reaction_vertical",
+        "presenter_screen",
+        "gameplay_facecam",
+    }
     segs = []
     for start, end, samples in shots:
         faces = video_layouts.face_elements(samples, H, W) if detector_ok else []
-        layout_name = video_layouts.choose_layout(video_type, len(faces))
-        selected_type = video_type
-        if layout_name is None:
-            selected_type = "general"
-            layout_name = video_layouts.LAYOUTS["general"]["default_layout"]
-        regions = video_layouts.compose_regions(selected_type, layout_name, faces, W, H)
-        if regions is None:
-            selected_type = "general"
-            layout_name = video_layouts.LAYOUTS["general"]["default_layout"]
-            regions = video_layouts.compose_regions(selected_type, layout_name, faces, W, H)
-        if regions is None:
-            regions = [{
-                "source": "main_video",
-                "x": 0,
-                "y": 0,
-                "width": 1,
-                "height": 1,
-                "crop": video_layouts._cover_crop(W, H, 1080 / 1920),
-                "element_id": "main_video",
-            }]
-
-        conventional_layout = (
-            "stacked" if layout_name in {
-                "two_person_vertical", "interviewer_guest", "reaction_vertical",
-                "presenter_screen", "gameplay_facecam",
-            } else "single"
-        )
-        composition = {
-            "video_type": selected_type,
-            "layout": layout_name,
-            "regions": regions,
-        }
+        selected_type, layout_name, regions = _resolve_shot_composition(video_type, faces, W, H)
+        conventional_layout = "stacked" if layout_name in stacked_names else "single"
+        composition = {"video_type": selected_type, "layout": layout_name, "regions": regions}
         if segs and end - start < MIN_SHOT:
             previous = segs[-1]
             conventional_layout = previous["layout"]
@@ -203,6 +204,7 @@ def build_video_segments(shots, W, H, video_type, detector_ok) -> list[dict]:
 
 
 def build_auto_segments(shots, W, H, video_type, detector_ok, suggested_layouts=True) -> list[dict]:
+    """Select video-type suggested segments or legacy face-based auto segments."""
     if suggested_layouts:
         return build_video_segments(shots, W, H, video_type, detector_ok)
     return build_segments(shots, W, H, "auto", detector_ok)
@@ -266,7 +268,22 @@ def analyse(path, t0, t1, detector: FaceDetector, step=None):
     return W, H, shots
 
 
-def run(job, clip: dict):
+def _save_video_layout(job, n: int, video_type: str, segs: list[dict], suggested_layouts: bool) -> None:
+    video_layout_path = job.clip_dir(n) / "video_layout.json"
+    if suggested_layouts:
+        schema = {
+            "default_layout": video_layouts.LAYOUTS[video_type]["default_layout"],
+            "layouts": dict(video_layouts.LAYOUTS[video_type]["layouts"]),
+            "segments": [{"start": sg["start"], "end": sg["end"], **sg["composition"]} for sg in segs],
+        }
+        schema["layouts"].setdefault("smart_crop", video_layouts.LAYOUTS["general"]["layouts"]["smart_crop"])
+        job.save({video_type: schema}, f"clip_{n}", "video_layout.json")
+    elif video_layout_path.exists():
+        video_layout_path.unlink()
+
+
+def run(job, clip: dict) -> None:
+    """Detect shots/faces in a clip and save its 9:16 framing plan."""
     s, n = job.settings, clip["index"]
     key = f"clip_{n}.frame"
     video_layout_path = job.clip_dir(n) / "video_layout.json"
@@ -275,9 +292,7 @@ def run(job, clip: dict):
         layout_mode_matches = s.layout != "auto"
         if s.layout == "auto":
             previous_frame = job.load(f"clip_{n}", "frame.json", default={})
-            layout_mode_matches = (
-                previous_frame.get("suggested_video_layout_enabled", True) == suggested_layouts
-            )
+            layout_mode_matches = previous_frame.get("suggested_video_layout_enabled", True) == suggested_layouts
         if layout_mode_matches and (not suggested_layouts or video_layout_path.exists()):
             log.info(f"clip {n}: framing already decided - skipping")
             with job.pipe.step("frame", clip_label(clip, cached=True)):
@@ -289,9 +304,7 @@ def run(job, clip: dict):
         detector = FaceDetector(s.models_dir)
         W, H, shots = analyse(job.clip_dir(n) / "source.mp4", meta["trim_start"], meta["trim_end"], detector, step)
         if s.layout == "auto":
-            segs = build_auto_segments(
-                shots, W, H, video_type, detector.available, suggested_layouts
-            )
+            segs = build_auto_segments(shots, W, H, video_type, detector.available, suggested_layouts)
         else:
             segs = build_segments(shots, W, H, s.layout, detector.available)
         if segs:
@@ -307,23 +320,12 @@ def run(job, clip: dict):
         f"clip_{n}",
         "frame.json",
     )
-    if suggested_layouts:
-        schema = {
-            "default_layout": video_layouts.LAYOUTS[video_type]["default_layout"],
-            "layouts": dict(video_layouts.LAYOUTS[video_type]["layouts"]),
-            "segments": [
-                {"start": sg["start"], "end": sg["end"], **sg["composition"]}
-                for sg in segs
-            ],
-        }
-        schema["layouts"].setdefault(
-            "smart_crop", video_layouts.LAYOUTS["general"]["layouts"]["smart_crop"])
-        job.save({video_type: schema}, f"clip_{n}", "video_layout.json")
-    elif video_layout_path.exists():
-        video_layout_path.unlink()
+    _save_video_layout(job, n, video_type, segs, suggested_layouts)
     summary = Counter(sg.get("composition", {}).get("layout", sg["layout"]) for sg in segs)
-    log.info(f"clip {n}: {len(shots)} shots -> {len(segs)} segments " +
-             ", ".join(f"{k}x{v}" for k, v in summary.items()))
+    log.info(
+        f"clip {n}: {len(shots)} shots -> {len(segs)} segments "
+        + ", ".join(f"{k}x{v}" for k, v in summary.items())
+    )
     for sg in segs:
         name = sg.get("composition", {}).get("layout", sg["layout"])
         regions = sg.get("composition", {}).get("regions", sg["crops"])

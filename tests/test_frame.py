@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from frame import build_auto_segments, build_video_segments, decide, _suggested_layout_enabled
+from frame import _suggested_layout_enabled, build_auto_segments, build_video_segments, decide
 
 
 class FrameTests(unittest.TestCase):

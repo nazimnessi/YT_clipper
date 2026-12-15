@@ -38,23 +38,35 @@ def _load_model(s):
     return _MODEL
 
 
-def transcribe_file(path, s, step=None, language=None) -> tuple[list[dict], str]:
+def transcribe_file(path, s, step=None, language: str | None = None) -> tuple[list[dict], str]:
     """Return ([{start,end,text,words:[{w,s,e}]}], language). Times relative to the file."""
     model = _load_model(s)
-    segments, info = model.transcribe(str(path), language=whisper_language(language or s.language),
-                                      word_timestamps=True, vad_filter=True)
+    segments, info = model.transcribe(
+        str(path),
+        language=whisper_language(language or s.language),
+        word_timestamps=True,
+        vad_filter=True,
+    )
     dur = info.duration or 1
     out = []
     for seg in segments:
-        out.append({"start": round(seg.start, 2), "end": round(seg.end, 2), "text": seg.text.strip(),
-                    "words": [{"w": w.word.strip(), "s": round(w.start, 2), "e": round(w.end, 2)}
-                              for w in (seg.words or []) if w.word.strip()]})
+        out.append({
+            "start": round(seg.start, 2),
+            "end": round(seg.end, 2),
+            "text": seg.text.strip(),
+            "words": [
+                {"w": w.word.strip(), "s": round(w.start, 2), "e": round(w.end, 2)}
+                for w in (seg.words or [])
+                if w.word.strip()
+            ],
+        })
         if step:
             step.fraction(seg.end / dur, label=f"{seg.end:.0f}/{dur:.0f}s audio")
     return out, info.language
 
 
-def flat_words(segments) -> list[dict]:
+def flat_words(segments: list[dict]) -> list[dict]:
+    """Flatten word dicts across all Whisper segments."""
     return [w for seg in segments for w in seg["words"]]
 
 
@@ -94,7 +106,8 @@ def snap_edges(words, target_start, target_end, min_len, max_len) -> tuple[float
     return start, end
 
 
-def run(job, clip: dict):
+def run(job, clip: dict) -> None:
+    """Transcribe a clip section and refine its trim edges onto pauses."""
     s, n = job.settings, clip["index"]
     key = f"clip_{n}.transcribe"
     if job.should_skip(key):

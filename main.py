@@ -10,11 +10,13 @@ Re-running the same command resumes from where it stopped (use --force to redo e
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
 import traceback
 from collections import defaultdict
+from pathlib import Path
 
 from rich.panel import Panel
 from rich.table import Table
@@ -54,10 +56,43 @@ def clips_to_download(value: str | None = None) -> int | None:
     return limit
 
 
+def _resolve_upload_folder(target: str, out_dir: Path) -> tuple[Path, str]:
+    """Resolve `--upload <id_or_folder>` to an existing job directory and video ID."""
+    raw = Path(target)
+    if raw.is_dir() and (
+        (raw / "info.json").exists() or (raw / "highlights.json").exists() or any(raw.glob("clip_*"))
+    ):
+        return raw, raw.name
+    folder = out_dir / raw.name
+    if folder.is_dir():
+        return folder, folder.name
+    raise SystemExit(f"Upload folder not found: {folder}")
+
+
+def _load_json_dict(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def resolve_input(s):
+    """Resolve the target video URL, ID, optional YT account, and niche pick."""
     rows = excel.read_rows(s.excel)
     url = s.url
     niche_pick = None
+    if getattr(s, "upload_video", None):
+        if s.niche:
+            log.info("--upload <folder> provided; ignoring niche setting")
+        folder, vid = _resolve_upload_folder(s.upload_video, s.out)
+        info = _load_json_dict(folder / "info.json") or {}
+        url = info.get("webpage_url") or watch_url(vid)
+        account = s.yt_account or info.get("yt_account") or excel.find_account(rows, vid)
+        niche_pick = _load_json_dict(folder / "niche_pick.json")
+        return url, vid, account, niche_pick
     if url:
         if s.niche:
             log.info("--url provided; ignoring niche setting")
@@ -78,31 +113,44 @@ def resolve_input(s):
     return url, vid, account, niche_pick
 
 
-def banner(s, vid, account, log_file, niche_pick=None):
+def banner(
+    s,
+    vid: str,
+    account: str | None,
+    log_file,
+    niche_pick: dict | None = None,
+    job_folder: Path | None = None,
+) -> None:
+    """Print the run configuration summary panel."""
     clip_limit = clips_to_download()
     t = Table.grid(padding=(0, 2))
+    if getattr(s, "upload_video", None):
+        t.add_row("Mode", f"Upload existing ({job_folder or (s.out / vid)})")
     if niche_pick:
         t.add_row("Niche", f"{niche_pick['niche']} (top in last {s.niche_days}d, {s.niche_language})")
     t.add_row("Video", watch_url(vid))
     t.add_row("YT account", account or "-")
-    clips_desc = ("All (full video, skip intro)" if s.all_clips else str(s.clips))
-    t.add_row("Clips", f"{clips_desc} x {s.min_sec:.0f}-{s.max_sec:.0f}s, layout {s.layout}")
-    t.add_row("Clips to process", "All" if clip_limit is None else str(clip_limit))
-    if s.split_start is not None:
-        t.add_row("Split range", f"{s.split_start:.1f}-{s.split_end:.1f}s, target {s.split_duration}s")
-    t.add_row("AI", f"{s.ai} ({len(s.ai_model_hierarchy)} ranked models)")
-    t.add_row("Whisper", f"{s.whisper_model} on {s.whisper_device}")
+    if not getattr(s, "upload_video", None):
+        clips_desc = "All (full video, skip intro)" if s.all_clips else str(s.clips)
+        t.add_row("Clips", f"{clips_desc} x {s.min_sec:.0f}-{s.max_sec:.0f}s, layout {s.layout}")
+        t.add_row("Clips to process", "All" if clip_limit is None else str(clip_limit))
+        if s.split_start is not None:
+            t.add_row("Split range", f"{s.split_start:.1f}-{s.split_end:.1f}s, target {s.split_duration}s")
+        t.add_row("AI", f"{s.ai} ({len(s.ai_model_hierarchy)} ranked models)")
+        t.add_row("Whisper", f"{s.whisper_model} on {s.whisper_device}")
     t.add_row("Upload", f"ON ({s.privacy})" if s.upload else "OFF (use --upload to enable)")
-    t.add_row("Output", str(s.out / vid))
+    t.add_row("Output", str(job_folder or (s.out / vid)))
     t.add_row("Log", str(log_file))
     console.print(Panel(t, title="YouTube Clipper", expand=False))
 
 
 def first_line(e: Exception) -> str:
+    """Return the first non-empty line of `e` or its class name."""
     return (str(e).splitlines() or [type(e).__name__])[0]
 
 
-def summary(job, results, timings, started):
+def summary(job: Job, results: list[dict], timings: dict[str, float], started: float) -> None:
+    """Print the final clip result table and step timings."""
     t = Table(title="Result", show_lines=False)
     for col in ("#", "Title", "Length", "Layout", "Picked by", "Status", "File / URL"):
         t.add_column(col, overflow="fold")
@@ -115,95 +163,209 @@ def summary(job, results, timings, started):
     console.print(f"[bold]Total time: {time.time() - started:.0f}s[/]   results: {job.path('results.json')}")
 
 
-def main():
+def _timed(timings: dict[str, float], name: str, fn, *args):
+    started = time.time()
+    try:
+        return fn(*args)
+    finally:
+        timings[name] += time.time() - started
+
+
+def _clip_result_record(job: Job, clip: dict, s, status: str = "ok", error: str | None = None) -> dict:
+    n = clip["index"]
+    meta = job.clip_meta(n)
+    fr = job.load(f"clip_{n}", "frame.json", default={})
+    rec = {
+        "index": n,
+        "title": clip["title"],
+        "picked_by": clip.get("picked_by"),
+        "start": clip["start"],
+        "end": clip["end"],
+        "status": status,
+        "length": meta.get("final_duration") or meta.get("duration") or 0,
+        "layout": "+".join(
+            sorted({
+                sg.get("composition", {}).get("layout") or sg.get("layout", "?")
+                for sg in fr.get("segments", [])
+            })
+        ) or "-",
+        "output": meta.get("output"),
+        "url": meta.get("url"),
+    }
+    if error:
+        rec["error"] = error
+    if rec["status"] == "ok" and not s.upload:
+        rec["status"] = "ok (not uploaded)"
+    return rec
+
+
+def _process_clip(job: Job, clip: dict, s, pipe: Pipeline, timings: dict[str, float]) -> dict:
+    """Run all per-clip pipeline steps and return the summary record."""
+    n = clip["index"]
+    status, error = "ok", None
+    for i, (name, fn) in enumerate(CLIP_STEPS):
+        if name == "publish" and not s.upload:
+            continue
+        try:
+            _timed(timings, name, fn, job, clip)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:  # noqa: BLE001 - one bad clip shouldn't stop the others
+            log.error(f"clip {n}: {name} failed: {first_line(e)[:300]}")
+            log.debug(traceback.format_exc())
+            job.state.mark(f"clip_{n}.{name}", status="failed", error=str(e)[:500])
+            status, error = f"failed at {name}", first_line(e)[:200]
+            rest = [x for x, _ in CLIP_STEPS[i + 1:] if x != "publish" or s.upload]
+            pipe.done += sum(WEIGHTS[x] for x in rest)  # keep the ETA honest
+            break
+    return _clip_result_record(job, clip, s, status=status, error=error)
+
+
+def _load_rendered_clips(job: Job) -> list[dict]:
+    """Load clips in `job.folder` that have a rendered `final.mp4` ready to upload."""
+    planned = job.clips()
+    if planned:
+        ready = [c for c in planned if (job.clip_dir(c["index"]) / "final.mp4").exists()]
+        skipped = [c["index"] for c in planned if not (job.clip_dir(c["index"]) / "final.mp4").exists()]
+        if skipped:
+            log.info(f"skipping unrendered clip(s) without final.mp4: {skipped}")
+    else:
+        ready = []
+        clip_dirs = sorted(
+            (p for p in job.folder.glob("clip_*") if p.is_dir() and p.name[5:].isdigit()),
+            key=lambda p: int(p.name[5:]),
+        )
+        for cdir in clip_dirs:
+            if not (cdir / "final.mp4").exists():
+                continue
+            idx = int(cdir.name[5:])
+            meta = job.clip_meta(idx)
+            ready.append({
+                "index": idx,
+                "title": meta.get("title") or f"Clip {idx}",
+                "start": meta.get("start", 0),
+                "end": meta.get("end", 0),
+                "picked_by": meta.get("picked_by"),
+            })
+    if not ready:
+        raise SystemExit(f"No rendered clips (final.mp4) found in {job.folder}")
+    return ready
+
+
+def _run_upload_only(
+    job: Job,
+    s,
+    timings: dict[str, float],
+    results: list[dict],
+    save_results,
+) -> None:
+    """Upload already-rendered clips in `job.folder` without re-running earlier steps."""
+    clips = _load_rendered_clips(job)
+    total_clips = len(clips)
+    log.info(f"upload-only mode: uploading {total_clips} rendered clip(s) from {job.folder}")
+    with Pipeline(console, max(1, total_clips * WEIGHTS["publish"])) as pipe:
+        job.pipe = pipe
+        for clip in clips:
+            n = clip["index"]
+            item = clip | {"progress_total": total_clips}
+            status, error = "ok", None
+            try:
+                _timed(timings, "publish", publish.run, job, item)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.error(f"clip {n}: publish failed: {first_line(e)[:300]}")
+                log.debug(traceback.format_exc())
+                job.state.mark(f"clip_{n}.publish", status="failed", error=str(e)[:500])
+                status, error = "failed at publish", first_line(e)[:200]
+            results.append(_clip_result_record(job, item, s, status=status, error=error))
+            save_results()
+
+
+def _run_pipeline(
+    job: Job,
+    s,
+    timings: dict[str, float],
+    results: list[dict],
+    save_results,
+) -> None:
+    """Execute ingest, highlight planning, and per-clip processing with progress tracking."""
+    with Pipeline(console, total_weight(s.clips, s.upload)) as pipe:
+        job.pipe = pipe
+        _timed(timings, "ingest", ingest.run, job)
+        clips = _timed(timings, "highlight", highlight.run, job)
+        if not clips:
+            message = "No clips were selected: no usable highlights matched the configured clip length."
+            log.error(message)
+            console.print(f"[red]{message}[/]")
+            save_results()
+            sys.exit(2)
+
+        total_clips = len(clips)
+        clip_limit = clips_to_download()
+        if clip_limit is not None:
+            clips = clips[:clip_limit]
+            log.info(f"processing first {len(clips)} clip(s) (CLIPS_TO_DOWNLOAD={clip_limit})")
+        pipe.set_total(total_weight(len(clips), s.upload))
+
+        for clip in clips:
+            rec = _process_clip(job, clip | {"progress_total": total_clips}, s, pipe, timings)
+            results.append(rec)
+            save_results()
+
+
+def main() -> None:
+    """CLI entrypoint for the YouTube Clipper pipeline."""
     s = load_settings()
     log_file = logs.setup_logging(s.logs, s.verbose)
     if s.insecure:
         net.enable_insecure()
         log.warning("SSL certificate checks are OFF (--insecure)")
-    ffmpeg.check_installed()
+    if not s.upload_video:
+        ffmpeg.check_installed()
 
     url, vid, account, niche_pick = resolve_input(s)
     s.yt_account = account
-    banner(s, vid, account, log_file, niche_pick=niche_pick)
+    job_folder = _resolve_upload_folder(s.upload_video, s.out)[0] if s.upload_video else (s.out / vid)
+    banner(s, vid, account, log_file, niche_pick=niche_pick, job_folder=job_folder)
 
-    job = Job(settings=s, url=url, video_id=vid, folder=s.out / vid)
+    job = Job(settings=s, url=url, video_id=vid, folder=job_folder)
     if s.force:
-        job.state.clear()
+        if s.upload_video:
+            for key in [k for k in job.state.data if k.endswith(".publish")]:
+                job.state.clear(prefix=key)
+        else:
+            job.state.clear()
     vlog = logs.add_file_log(job.path("run.log"))
     log.info(f"run started for {vid} (settings: {s.model_dump_json(exclude={'subtitles'})})")
-    if niche_pick:
+    if niche_pick and not s.upload_video:
         job.save(niche_pick, "niche_pick.json")
-        log.info(f"niche selected: '{niche_pick['title']}' ({vid}) | {niche_pick['view_count']:,} views | "
-                 f"saved {job.path('niche_pick.json')}")
+        log.info(
+            f"niche selected: '{niche_pick['title']}' ({vid}) | {niche_pick['view_count']:,} views | "
+            f"saved {job.path('niche_pick.json')}"
+        )
     started = time.time()
-    timings = defaultdict(float)
-    results = []
+    timings: dict[str, float] = defaultdict(float)
+    results: list[dict] = []
 
-    def save_results():
-        payload = {"video": url, "video_id": vid, "yt_account": account, "upload": s.upload,
-                   "clips": results, "timings": dict(timings)}
+    def save_results() -> None:
+        payload = {
+            "video": url,
+            "video_id": vid,
+            "yt_account": account,
+            "upload": s.upload,
+            "clips": results,
+            "timings": dict(timings),
+        }
         if niche_pick:
             payload["niche"] = niche_pick
         job.save(payload, "results.json")
 
-    def timed(name, fn, *a):
-        t = time.time()
-        try:
-            return fn(*a)
-        finally:
-            timings[name] += time.time() - t
-
     try:
-        with Pipeline(console, total_weight(s.clips, s.upload)) as pipe:
-            job.pipe = pipe
-            timed("ingest", ingest.run, job)
-            clips = timed("highlight", highlight.run, job)
-            if not clips:
-                message = "No clips were selected: no usable highlights matched the configured clip length."
-                log.error(message)
-                console.print(f"[red]{message}[/]")
-                save_results()
-                sys.exit(2)
-            total_clips = len(clips)
-            clip_limit = clips_to_download()
-            if clip_limit is not None:
-                clips = clips[:clip_limit]
-                log.info(f"processing first {len(clips)} clip(s) (CLIPS_TO_DOWNLOAD={clip_limit})")
-            pipe.set_total(total_weight(len(clips), s.upload))
-
-            for clip in clips:
-                clip = clip | {"progress_total": total_clips}
-                n = clip["index"]
-                rec = {"index": n, "title": clip["title"], "picked_by": clip.get("picked_by"),
-                       "start": clip["start"], "end": clip["end"], "status": "ok"}
-                for i, (name, fn) in enumerate(CLIP_STEPS):
-                    if name == "publish" and not s.upload:
-                        continue
-                    try:
-                        timed(name, fn, job, clip)
-                    except KeyboardInterrupt:
-                        raise
-                    except Exception as e:  # noqa: BLE001 - one bad clip shouldn't stop the others
-                        log.error(f"clip {n}: {name} failed: {first_line(e)[:300]}")
-                        log.debug(traceback.format_exc())
-                        job.state.mark(f"clip_{n}.{name}", status="failed", error=str(e)[:500])
-                        rec.update(status=f"failed at {name}", error=first_line(e)[:200])
-                        rest = [x for x, _ in CLIP_STEPS[i + 1:] if x != "publish" or s.upload]
-                        pipe.done += sum(WEIGHTS[x] for x in rest)   # keep the ETA honest
-                        break
-                meta = job.clip_meta(n)
-                fr = job.load(f"clip_{n}", "frame.json", default={})
-                rec.update(length=meta.get("final_duration") or meta.get("duration") or 0,
-                           layout="+".join(sorted({
-                               sg.get("composition", {}).get("layout") or sg.get("layout", "?")
-                               for sg in fr.get("segments", [])
-                           })) or "-",
-                           output=meta.get("output"), url=meta.get("url"))
-                if rec["status"] == "ok" and not s.upload:
-                    rec["status"] = "ok (not uploaded)"
-                results.append(rec)
-                save_results()
+        if s.upload_video:
+            _run_upload_only(job, s, timings, results, save_results)
+        else:
+            _run_pipeline(job, s, timings, results, save_results)
     except KeyboardInterrupt:
         log.warning("stopped by user - run the same command again to resume")
         sys.exit(130)

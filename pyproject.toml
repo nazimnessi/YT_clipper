@@ -1,0 +1,15 @@
+[project]
+name = "yt-clipper"
+version = "0.1.0"
+requires-python = ">=3.11"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["UP006", "UP007", "UP035"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["fetch", "frame", "highlight", "ingest", "main", "publish", "render", "transcribe", "utils"]

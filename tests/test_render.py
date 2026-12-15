@@ -2,7 +2,7 @@ import shutil
 import subprocess
 import unittest
 
-from render import _ts, build_filter, _render_key
+from render import _render_key, _ts, build_filter
 from utils.config import Settings
 
 

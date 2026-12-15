@@ -1,8 +1,11 @@
 """Tiny retry helper with exponential backoff."""
+from __future__ import annotations
+
 import time
 
 
 def retry(fn, attempts: int = 3, base_delay: float = 2.0, log=None, what: str = "call", retry_if=None):
+    """Call `fn` up to `attempts` times with exponential backoff on retryable errors."""
     last = None
     for i in range(1, attempts + 1):
         try:

@@ -22,6 +22,7 @@ class _StepFilter(logging.Filter):
 
 
 def setup_logging(log_dir: Path, verbose: bool = False) -> Path:
+    """Configure console + file logging and return the created run log path."""
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f"run_{datetime.now():%Y%m%d_%H%M%S}.log"
 
@@ -58,10 +59,12 @@ def add_file_log(path: Path) -> logging.Handler:
     return h
 
 
-def remove_handler(h: logging.Handler):
+def remove_handler(h: logging.Handler) -> None:
+    """Detach and close a previously added logging handler."""
     logging.getLogger().removeHandler(h)
     h.close()
 
 
 def get(step: str) -> logging.Logger:
+    """Return a step-namespaced logger for `step`."""
     return logging.getLogger(f"clipper.{step}")

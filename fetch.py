@@ -6,14 +6,15 @@ from __future__ import annotations
 
 from utils import ffmpeg
 from utils import log as logs
-from utils.progress import clip_label
 from utils import youtube as yt
+from utils.progress import clip_label
 from utils.retry import retry
 
 log = logs.get("fetch")
 
 
-def run(job, clip: dict):
+def run(job, clip: dict) -> None:
+    """Download the clip's padded time range and persist source metadata."""
     s, n = job.settings, clip["index"]
     key = f"clip_{n}.fetch"
     out = job.clip_dir(n) / "source.mp4"

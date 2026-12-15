@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from highlight import SplitCut, _chapter_clips, _split_clips
 import transcribe
+from highlight import SplitCut, _chapter_clips, _split_clips
 from utils.config import Settings, parse_timestamp
 
 

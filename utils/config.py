@@ -37,6 +37,8 @@ def parse_timestamp(value) -> float:
 
 
 class SubtitleStyle(BaseModel):
+    """Styling options for generated ASS karaoke subtitles."""
+
     font: str = "Arial"
     font_size: int = 80
     words_per_line: int = 3
@@ -47,6 +49,8 @@ class SubtitleStyle(BaseModel):
 
 
 class Settings(BaseModel):
+    """Validated runtime settings for the clipper pipeline."""
+
     # input
     url: Optional[str] = None
     excel: Path = Path("input_video.xlsx")
@@ -98,6 +102,7 @@ class Settings(BaseModel):
 
     # upload (OFF by default)
     upload: bool = False
+    upload_video: Optional[str] = None
     privacy: Literal["private", "unlisted", "public"] = "public"
     category_id: str = "22"
     client_secret: Path = Path("client_secret.json")
@@ -124,6 +129,8 @@ class Settings(BaseModel):
             raise ValueError("split_start and split_end must be provided together")
         if self.split_start is not None and self.split_end <= self.split_start:
             raise ValueError("split_end must be greater than split_start")
+        if self.upload_video and self.url:
+            raise ValueError("cannot combine --url with --upload <video_id>")
         return self
 
     @field_validator("split_start", "split_end", mode="before")
@@ -143,10 +150,12 @@ class Settings(BaseModel):
 
 
 def build_parser(standalone: bool = False) -> argparse.ArgumentParser:
-    S = argparse.SUPPRESS  # only arguments actually given override config.yaml
+    """Build CLI argument parser with suppressed defaults so config.yaml values stand unless overridden."""
+    suppress = argparse.SUPPRESS  # only arguments actually given override config.yaml
     p = argparse.ArgumentParser(
         description="YouTube clipper: long video -> vertical Shorts with subtitles.",
-        argument_default=S)
+        argument_default=suppress,
+    )
     p.add_argument("--url", help="YouTube video URL")
     p.add_argument("--excel", type=Path, help="input Excel (default input_video.xlsx)")
     p.add_argument("--niche", help="YouTube niche/topic to auto-pick the top recent video")
@@ -169,7 +178,12 @@ def build_parser(standalone: bool = False) -> argparse.ArgumentParser:
     p.add_argument("--whisper-model", dest="whisper_model", help="tiny|base|small|medium|large-v3")
     p.add_argument("--whisper-device", dest="whisper_device", choices=["auto", "cpu", "cuda"])
     p.add_argument("--language", help="spoken language code, e.g. en, hi (default auto)")
-    p.add_argument("--upload", action="store_true", help="upload clips to YouTube (default OFF)")
+    p.add_argument(
+        "--upload",
+        nargs="?",
+        const=True,
+        help="upload clips to YouTube, or pass a video ID / data folder to upload already-rendered clips",
+    )
     p.add_argument("--privacy", choices=["private", "unlisted", "public"], help="upload privacy")
     p.add_argument("--out", type=Path, help="output folder (default data/)")
     p.add_argument("--cookies-from-browser", dest="cookies_from_browser",
@@ -194,36 +208,54 @@ def _flatten_yaml(d: dict) -> dict:
     return flat
 
 
-def load_settings(argv=None, standalone: bool = False) -> Settings:
-    load_dotenv()
-    args = vars(build_parser(standalone).parse_args(argv))
-    cfg_path = Path(args.pop("config", "config.yaml"))
-    data = {}
-    if cfg_path.exists():
-        data = _flatten_yaml(yaml.safe_load(cfg_path.read_text(encoding="utf-8")))
-    data = {k: v for k, v in data.items() if v is not None}
-
+def _apply_env_overrides(data: dict, args: dict) -> None:
+    """Apply supported `.env` overrides onto `data` before CLI args take precedence."""
     env_niche = os.getenv("NICHE", "").strip()
     if env_niche:
         data["niche"] = env_niche
+
     env_days = os.getenv("NICHE_DAYS", "").strip()
     if env_days:
         try:
             data["niche_days"] = int(env_days)
         except ValueError as exc:
             raise ValueError("NICHE_DAYS must be a positive integer") from exc
+
     env_lang = os.getenv("NICHE_LANGUAGE", "").strip()
     if env_lang:
         data["niche_language"] = env_lang
+
     clips_env = os.getenv("CLIPS_TO_DOWNLOAD", "All").strip().lower()
     if clips_env == "all" and "clips" not in args and "split_start" not in args and "all_clips" not in data:
         data["all_clips"] = True
 
+
+def load_settings(argv=None, standalone: bool = False) -> Settings:
+    """Load settings from defaults, `config.yaml`, `.env`, and CLI arguments."""
+    load_dotenv()
+    args = vars(build_parser(standalone).parse_args(argv))
+    cfg_path = Path(args.pop("config", "config.yaml"))
+    data: dict = {}
+    if cfg_path.exists():
+        data = _flatten_yaml(yaml.safe_load(cfg_path.read_text(encoding="utf-8")))
+    data = {k: v for k, v in data.items() if v is not None}
+
+    _apply_env_overrides(data, args)
+
     data.update(args)
+    raw_upload = data.get("upload")
+    if isinstance(raw_upload, str):
+        target = raw_upload.strip()
+        data["upload"] = True
+        if target:
+            data["upload_video"] = target
+    elif raw_upload is not None:
+        data["upload"] = bool(raw_upload)
+
     if "clips" in args and "all_clips" not in args:
         data["all_clips"] = False
     if isinstance(data.get("niche"), str):
         data["niche"] = data["niche"].strip() or None
-    if not env_lang and "niche_language" not in args and data.get("language"):
+    if not os.getenv("NICHE_LANGUAGE", "").strip() and "niche_language" not in args and data.get("language"):
         data["niche_language"] = str(data["language"]).strip()
     return Settings(**data)

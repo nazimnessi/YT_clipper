@@ -91,38 +91,46 @@ Return ONLY a JSON array, one entry per candidate:
 CANDIDATES:
 {candidates}"""
 
-SPLIT_PROMPT = """You are an expert video editor dividing a user-selected part of a video into consecutive short videos.
+SPLIT_PROMPT = (
+    "You are an expert video editor dividing a user-selected part of a video "
+    "into consecutive short videos.\n\n"
+    "The requested source range is {start:.2f} to {end:.2f} seconds. "
+    "The target duration is {target} seconds; aim for {lower}-{upper} seconds per clip, "
+    "but prioritize complete thoughts and natural topic endings.\n"
+    "Use the transcript and the attached video frames. Frames are sampled in time order and "
+    "labeled with approximate source timestamps. Choose cuts where a sentence, explanation, "
+    "story beat, or visual moment has reached a satisfying ending. Never end in the middle of "
+    "a sentence or action. Avoid cuts that make a clip depend on the previous clip.\n"
+    "Cover the entire requested range without gaps or overlaps. Return one entry per clip, "
+    "with each entry's end as an absolute source timestamp. "
+    "The last entry must end at {end:.2f}.\n\n"
+    "Return ONLY a JSON array:\n"
+    '[{{"end": <absolute seconds>, "title": "<short title in the spoken language>", '
+    '"reason": "<why this is a complete ending>"}}]\n\n'
+    "TRANSCRIPT (lines include source timestamps):\n{transcript}"
+)
 
-The requested source range is {start:.2f} to {end:.2f} seconds. The target duration is {target} seconds; aim for {lower}-{upper} seconds per clip, but prioritize complete thoughts and natural topic endings.
-Use the transcript and the attached video frames. Frames are sampled in time order and labeled with approximate source timestamps. Choose cuts where a sentence, explanation, story beat, or visual moment has reached a satisfying ending. Never end in the middle of a sentence or action. Avoid cuts that make a clip depend on the previous clip.
-Cover the entire requested range without gaps or overlaps. Return one entry per clip, with each entry's end as an absolute source timestamp. The last entry must end at {end:.2f}.
+INTRO_PROMPT = (
+    "Identify where the opening intro / channel welcome / hook / sponsor / music opener ends "
+    "and the main video content starts.\n"
+    'Video: "{title}" by {channel}\n'
+    "Chapters: {chapters}\n\n"
+    "Transcript from the first {window:.0f} seconds:\n{transcript}\n\n"
+    "Rules:\n"
+    "- Return intro_end = 0 if the video begins directly with the main content (no intro).\n"
+    "- Otherwise return intro_end (in seconds, <= {window:.0f}) at the exact boundary "
+    "where the intro finishes and the main topic begins.\n"
+    "- Never classify main content as intro.\n"
+    'Return ONLY JSON: {{"intro_end": <seconds>, "reason": "<short reason>"}}'
+)
 
-Return ONLY a JSON array:
-[{{"end": <absolute seconds>, "title": "<short title in the spoken language>", "reason": "<why this is a complete ending>"}}]
-
-TRANSCRIPT (lines include source timestamps):
-{transcript}"""
-
-INTRO_PROMPT = """Identify where the opening intro / channel welcome / hook / sponsor / music opener ends and the main video content starts.
-Video: "{title}" by {channel}
-Chapters: {chapters}
-
-Transcript from the first {window:.0f} seconds:
-{transcript}
-
-Rules:
-- Return intro_end = 0 if the video begins directly with the main content (no intro).
-- Otherwise return intro_end (in seconds, <= {window:.0f}) at the exact boundary where the intro finishes and the main topic begins.
-- Never classify main content as intro.
-Return ONLY JSON: {{"intro_end": <seconds>, "reason": "<short reason>"}}"""
-
-TITLE_BATCH_PROMPT = """Write catchy, concise YouTube Shorts titles (max 70 chars each, no hashtags, in the clip's spoken language) for these consecutive clips from "{vtitle}".
-
-Return ONLY a JSON array:
-[{{"index": <index>, "title": "<short title>"}}]
-
-CLIPS:
-{clips}"""
+TITLE_BATCH_PROMPT = (
+    "Write catchy, concise YouTube Shorts titles (max 70 chars each, no hashtags, "
+    'in the clip\'s spoken language) for these consecutive clips from "{vtitle}".\n\n'
+    "Return ONLY a JSON array:\n"
+    '[{{"index": <index>, "title": "<short title>"}}]\n\n'
+    "CLIPS:\n{clips}"
+)
 
 
 # ---------------------------------------------------------------- signals
@@ -383,7 +391,8 @@ INTRO_CHAPTER_RE = re.compile(
     re.I,
 )
 INTRO_CUE_RE = re.compile(
-    r"\b(let'?s\s+get\s+started|let'?s\s+dive\s+in|let'?s\s+jump\s+(?:right\s+)?in|without\s+further\s+ado|let'?s\s+begin)\b",
+    r"\b(let'?s\s+get\s+started|let'?s\s+dive\s+in|let'?s\s+jump\s+(?:right\s+)?in|"
+    r"without\s+further\s+ado|let'?s\s+begin)\b",
     re.I,
 )
 NON_SPEECH_RE = re.compile(r"^[\[\(].*[\]\)]$")
@@ -633,27 +642,54 @@ def fit_and_dedupe(cands, segs, duration, s, n) -> list[dict]:
 
 
 # ---------------------------------------------------------------- pickers
-def ai_pick(info, segs, heatmap, ctimes, s) -> list[dict]:
+def ai_pick(
+    info: dict,
+    segs: list[dict],
+    heatmap: list[dict],
+    ctimes: list[tuple[float, int]],
+    s,
+) -> list[dict]:
+    """Use two-pass AI ranking to propose and score highlight candidates."""
     duration = info.get("duration") or (segs[-1]["end"] if segs else 0)
-    prompt = PASS1.format(title=info.get("title", ""), channel=info.get("channel", ""), minutes=duration / 60,
-                          signals=signals_text(heatmap, ctimes, info.get("chapters")), n=N_CANDIDATES,
-                          min_s=s.min_sec, max_s=s.max_sec, transcript=transcript_text(segs))
+    prompt = PASS1.format(
+        title=info.get("title", ""),
+        channel=info.get("channel", ""),
+        minutes=duration / 60,
+        signals=signals_text(heatmap, ctimes, info.get("chapters")),
+        n=N_CANDIDATES,
+        min_s=s.min_sec,
+        max_s=s.max_sec,
+        transcript=transcript_text(segs),
+    )
     log.debug(f"pass 1 prompt: {len(prompt)} chars")
     cands, provider = ask_json(prompt, List[Candidate], s, log, what="find candidates")
     cands = [c.model_dump() for c in cands if c.end > c.start]
     log.info(f"pass 1 ({provider}): {len(cands)} candidates")
 
-    listing = "\n\n".join(f"id {i}: {c['start']:.0f}-{c['end']:.0f}s\n\"{text_between(segs, c['start'], c['end'])[:1500]}\""
-                          for i, c in enumerate(cands))
+    listing = "\n\n".join(
+        f'id {i}: {c["start"]:.0f}-{c["end"]:.0f}s\n"{text_between(segs, c["start"], c["end"])[:1500]}"'
+        for i, c in enumerate(cands)
+    )
     try:
-        scores, p2 = ask_json(PASS2.format(title=info.get("title", ""), candidates=listing),
-                              List[Score], s, log, what="score candidates")
+        scores, p2 = ask_json(
+            PASS2.format(title=info.get("title", ""), candidates=listing),
+            List[Score],
+            s,
+            log,
+            what="score candidates",
+        )
         by_id = {x.id: x for x in scores}
         for i, c in enumerate(cands):
             sc = by_id.get(i)
             if sc:
-                c["score"] = round(0.35 * sc.hook + 0.25 * sc.payoff + 0.25 * sc.standalone + 0.15 * sc.emotion
-                                   + 2 * heat_avg(heatmap, c["start"], c["end"]), 2)
+                c["score"] = round(
+                    0.35 * sc.hook
+                    + 0.25 * sc.payoff
+                    + 0.25 * sc.standalone
+                    + 0.15 * sc.emotion
+                    + 2 * heat_avg(heatmap, c["start"], c["end"]),
+                    2,
+                )
                 c["title"] = sc.title or c["title"]
                 c["detail"] = sc.model_dump(exclude={"id", "title"})
             else:
@@ -674,56 +710,49 @@ def heuristic_pick(segs, heatmap, ctimes, s) -> list[dict]:
     target = (s.min_sec + s.max_sec) / 2
     cands = []
     max_c = max([w for _, w in ctimes], default=1)
-    for i, sg in enumerate(segs):
+    for sg in segs:
         a, b = sg["start"], sg["start"] + target
         words = sum(len(x["text"].split()) for x in segs if a <= x["start"] < b)
         mentions = sum(w for t, w in ctimes if a - 5 <= t <= b)
-        score = (6 * heat_avg(heatmap, a, b) + 3 * min(mentions / max_c, 1) + 1 * min(words / (target * 3), 1))
-        cands.append({"start": a, "end": b, "title": sg["text"][:70], "score": round(score, 3),
-                      "reason": "heatmap/comments/speech density", "picked_by": "heuristic"})
+        score = 6 * heat_avg(heatmap, a, b) + 3 * min(mentions / max_c, 1) + min(words / (target * 3), 1)
+        cands.append({
+            "start": a,
+            "end": b,
+            "title": sg["text"][:70],
+            "score": round(score, 3),
+            "reason": "heatmap/comments/speech density",
+            "picked_by": "heuristic",
+        })
     return cands
 
 
-def run(job) -> list[dict]:
+def _run_split_mode(job) -> list[dict]:
     s = job.settings
-    if s.split_start is not None:
-        info = job.load("info.json")
-        segs = job.load("captions.json", default=[])
-        if info.get("duration") and s.split_end > info["duration"]:
-            raise ValueError(
-                f"split end {s.split_end:.2f}s exceeds video duration {info['duration']:.2f}s"
-            )
-        chapter_clips = _chapter_clips(
-            info.get("chapters"), s.split_start, s.split_end
-        )
-        mode = "split_chapters" if chapter_clips is not None else "split_range"
-        state = job.state.data.get("highlight", {})
-        if (job.should_skip("highlight") and state.get("mode") == mode
-                and state.get("split_start") == s.split_start
-                and state.get("split_end") == s.split_end
-                and state.get("split_duration") == s.split_duration and job.clips()):
-            log.info("split boundaries already planned - skipping")
-            with job.pipe.step("highlight", "(cached)"):
-                return job.clips()
-        if chapter_clips is None and not segs:
-            raise RuntimeError("no transcript available - cannot split the selected range")
-        return _split_range(job, info, segs)
-    if getattr(s, "all_clips", False):
-        state = job.state.data.get("highlight", {})
-        if job.should_skip("highlight") and state.get("mode") == "all_clips" and job.clips():
-            log.info("full-video clips already planned - skipping")
-            with job.pipe.step("highlight", "(cached)"):
-                return job.clips()
-        info = job.load("info.json")
-        segs = job.load("captions.json", default=[])
-        if not segs and not info.get("duration"):
-            raise RuntimeError("no transcript or duration available - cannot split full video")
-        return split_full_video(job, info, segs)
-    if (job.should_skip("highlight") and job.clips()
-            and job.state.data.get("highlight", {}).get("mode") not in {"split_range", "split_chapters", "all_clips"}):
-        log.info("highlights already chosen - skipping")
+    info = job.load("info.json")
+    segs = job.load("captions.json", default=[])
+    if info.get("duration") and s.split_end > info["duration"]:
+        raise ValueError(f"split end {s.split_end:.2f}s exceeds video duration {info['duration']:.2f}s")
+    chapter_clips = _chapter_clips(info.get("chapters"), s.split_start, s.split_end)
+    mode = "split_chapters" if chapter_clips is not None else "split_range"
+    state = job.state.data.get("highlight", {})
+    if (
+        job.should_skip("highlight")
+        and state.get("mode") == mode
+        and state.get("split_start") == s.split_start
+        and state.get("split_end") == s.split_end
+        and state.get("split_duration") == s.split_duration
+        and job.clips()
+    ):
+        log.info("split boundaries already planned - skipping")
         with job.pipe.step("highlight", "(cached)"):
             return job.clips()
+    if chapter_clips is None and not segs:
+        raise RuntimeError("no transcript available - cannot split the selected range")
+    return _split_range(job, info, segs)
+
+
+def _run_highlight_picks(job) -> list[dict]:
+    s = job.settings
     info = job.load("info.json")
     segs = job.load("captions.json", default=[])
     heatmap = job.load("heatmap.json", default=[])
@@ -757,11 +786,40 @@ def run(job) -> list[dict]:
     if not clips:
         raise RuntimeError("no usable clips found (video too short for the min/max clip length?)")
     for c in clips:
-        log.info(f"clip {c['index']}: {c['start']:.1f}-{c['end']:.1f}s ({c['end'] - c['start']:.0f}s) "
-                 f"score {c.get('score', 0)} [{c['picked_by']}] \"{c['title']}\"")
+        log.info(
+            f"clip {c['index']}: {c['start']:.1f}-{c['end']:.1f}s ({c['end'] - c['start']:.0f}s) "
+            f"score {c.get('score', 0)} [{c['picked_by']}] \"{c['title']}\""
+        )
     job.save(clips, "highlights.json")
     job.state.mark("highlight", clips=len(clips))
     return clips
+
+
+def run(job) -> list[dict]:
+    """Plan clips for `job` using split range, full-video split, or highlight picking."""
+    s = job.settings
+    if s.split_start is not None:
+        return _run_split_mode(job)
+    if getattr(s, "all_clips", False):
+        state = job.state.data.get("highlight", {})
+        if job.should_skip("highlight") and state.get("mode") == "all_clips" and job.clips():
+            log.info("full-video clips already planned - skipping")
+            with job.pipe.step("highlight", "(cached)"):
+                return job.clips()
+        info = job.load("info.json")
+        segs = job.load("captions.json", default=[])
+        if not segs and not info.get("duration"):
+            raise RuntimeError("no transcript or duration available - cannot split full video")
+        return split_full_video(job, info, segs)
+    if (
+        job.should_skip("highlight")
+        and job.clips()
+        and job.state.data.get("highlight", {}).get("mode") not in {"split_range", "split_chapters", "all_clips"}
+    ):
+        log.info("highlights already chosen - skipping")
+        with job.pipe.step("highlight", "(cached)"):
+            return job.clips()
+    return _run_highlight_picks(job)
 
 
 if __name__ == "__main__":

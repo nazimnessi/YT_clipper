@@ -4,22 +4,28 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
 from collections import deque
 
 
 class FFmpegError(RuntimeError):
-    pass
+    """Raised when `ffmpeg` or `ffprobe` exits with a non-zero status."""
 
 
-def check_installed():
+def check_installed() -> None:
+    """Exit early if `ffmpeg` or `ffprobe` is missing from PATH."""
     missing = [b for b in ("ffmpeg", "ffprobe") if not shutil.which(b)]
     if missing:
         raise SystemExit(f"{', '.join(missing)} not found on PATH. Install ffmpeg first (see README).")
 
 
 def probe(path) -> dict:
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
-                       capture_output=True, text=True)
+    """Inspect media streams and duration via `ffprobe`."""
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+        capture_output=True,
+        text=True,
+    )
     if r.returncode != 0:
         raise FFmpegError(f"ffprobe failed on {path}: {r.stderr.strip()[-500:]}")
     d = json.loads(r.stdout)
@@ -38,17 +44,23 @@ def probe(path) -> dict:
     }
 
 
-def run(args: list, duration: float | None = None, on_progress=None, log=None, cwd=None):
+def run(args: list, duration: float | None = None, on_progress=None, log=None, cwd=None) -> None:
     """Run ffmpeg; calls on_progress(fraction 0..1) while encoding. Raises FFmpegError with stderr tail."""
     cmd = ["ffmpeg", "-y", "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1", *map(str, args)]
     if log:
         log.debug("ffmpeg " + " ".join(f'"{a}"' if " " in str(a) else str(a) for a in cmd[1:]))
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            encoding="utf-8", errors="replace", cwd=cwd)
-    err_tail = deque(maxlen=40)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        cwd=cwd,
+    )
+    err_tail: deque[str] = deque(maxlen=40)
 
-    import threading
-    t = threading.Thread(target=lambda: [err_tail.append(l) for l in proc.stderr], daemon=True)
+    t = threading.Thread(target=lambda: err_tail.extend(proc.stderr), daemon=True)
     t.start()
     for line in proc.stdout:
         if on_progress and duration and line.startswith("out_time_us="):

@@ -9,19 +9,25 @@ from pathlib import Path
 
 from utils import net
 
+DEFAULT_MIN_NICHE_DURATION = 180
+DEFAULT_SEARCH_LIMIT = 40
+DEFAULT_MAX_INSPECT = 15
+FLAT_DATE_BUFFER_SEC = 3 * 86400
 ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/|embed/)([\w-]{11})")
 
 
 def video_id(url: str) -> str:
-    m = ID_RE.search(url or "")
-    if m:
-        return m.group(1)
+    """Extract an 11-character YouTube video ID from a URL or bare ID."""
+    match = ID_RE.search(url or "")
+    if match:
+        return match.group(1)
     if re.fullmatch(r"[\w-]{11}", url or ""):
         return url
     raise ValueError(f"Could not find a YouTube video id in: {url!r}")
 
 
 def watch_url(vid: str) -> str:
+    """Return the canonical YouTube watch URL for `vid`."""
     return f"https://www.youtube.com/watch?v={vid}"
 
 
@@ -30,33 +36,44 @@ class _YdlLogger:
     def __init__(self, log):
         self.log = log
 
-    def debug(self, msg):
+    def debug(self, msg: str) -> None:
         self.log.debug(f"yt-dlp: {msg}")
 
     info = debug
 
-    def warning(self, msg):
+    def warning(self, msg: str) -> None:
         self.log.warning(f"yt-dlp: {msg}")
 
-    def error(self, msg):
+    def error(self, msg: str) -> None:
         self.log.error(f"yt-dlp: {msg}")
 
 
 def _base_opts(s, log) -> dict:
-    o = {"quiet": True, "no_warnings": False, "noprogress": True, "logger": _YdlLogger(log),
-         "nocheckcertificate": net.insecure(), "retries": 5, "fragment_retries": 5}
+    opts = {
+        "quiet": True,
+        "no_warnings": False,
+        "noprogress": True,
+        "logger": _YdlLogger(log),
+        "nocheckcertificate": net.insecure(),
+        "retries": 5,
+        "fragment_retries": 5,
+    }
     if s.cookies_from_browser:
-        o["cookiesfrombrowser"] = (s.cookies_from_browser,)
-    return o
+        opts["cookiesfrombrowser"] = (s.cookies_from_browser,)
+    return opts
 
 
 def extract_info(url: str, s, log, comments: bool = True) -> dict:
+    """Fetch sanitized YouTube metadata via yt-dlp without downloading media."""
     import yt_dlp
-    o = _base_opts(s, log) | {"skip_download": True}
+
+    opts = _base_opts(s, log) | {"skip_download": True}
     if comments:
-        o["getcomments"] = True
-        o["extractor_args"] = {"youtube": {"max_comments": ["100", "100", "0", "0"], "comment_sort": ["top"]}}
-    with yt_dlp.YoutubeDL(o) as ydl:
+        opts["getcomments"] = True
+        opts["extractor_args"] = {
+            "youtube": {"max_comments": ["100", "100", "0", "0"], "comment_sort": ["top"]}
+        }
+    with yt_dlp.YoutubeDL(opts) as ydl:
         return ydl.sanitize_info(ydl.extract_info(url, download=False))
 
 
@@ -68,7 +85,11 @@ def processed_video_ids(out_dir: Path | None) -> set[str]:
     for folder in Path(out_dir).iterdir():
         if not folder.is_dir():
             continue
-        if (folder / "results.json").exists() or any(folder.glob("clip_*/final.mp4")) or any(folder.glob("clip_*/upload.json")):
+        if (
+            (folder / "results.json").exists()
+            or any(folder.glob("clip_*/final.mp4"))
+            or any(folder.glob("clip_*/upload.json"))
+        ):
             ids.add(folder.name)
             continue
         state_file = folder / "state.json"
@@ -154,7 +175,7 @@ def _collect_flat_candidates(entries: list[dict], seen_ids: set[str], cutoff_ts:
             skips["too_short"] += 1
             continue
         ts = entry.get("timestamp")
-        if isinstance(ts, (int, float)) and ts < cutoff_ts - 3 * 86400:
+        if isinstance(ts, (int, float)) and ts < cutoff_ts - FLAT_DATE_BUFFER_SEC:
             skips["too_old"] += 1
             continue
         candidates.append(entry)
@@ -162,54 +183,76 @@ def _collect_flat_candidates(entries: list[dict], seen_ids: set[str], cutoff_ts:
     return candidates
 
 
-def _inspect_niche_candidates(candidates: list[dict], s, log, cutoff_date: date, min_duration: int,
-                              target_lang: str, max_inspect: int, skips: Counter) -> dict | None:
-    inspected = 0
-    for cand in candidates[:max_inspect]:
-        vid = cand["id"]
-        inspected += 1
-        try:
-            full = extract_info(watch_url(vid), s, log, comments=False)
-        except Exception as exc:  # noqa: BLE001 - skip unavailable candidates
-            skips["unavailable"] += 1
-            log.debug(f"niche candidate {vid} skipped (extract error): {str(exc)[:120]}")
-            continue
-        if full.get("live_status") in ("is_live", "is_upcoming"):
-            skips["live"] += 1
-            continue
-        dur = full.get("duration") or 0
-        if dur < min_duration:
-            skips["too_short"] += 1
-            continue
-        up_date = _parse_upload_date(full)
-        if not up_date or up_date < cutoff_date:
-            skips["too_old"] += 1
-            continue
-        lang_ok, matched_lang = _matches_language(full, target_lang)
-        if not lang_ok:
-            skips["wrong_language"] += 1
-            continue
+def _verify_niche_candidate(
+    cand: dict,
+    s,
+    log,
+    cutoff_date: date,
+    min_duration: int,
+    target_lang: str,
+    skips: Counter,
+) -> dict | None:
+    vid = cand["id"]
+    try:
+        full = extract_info(watch_url(vid), s, log, comments=False)
+    except Exception as exc:  # noqa: BLE001 - skip unavailable candidates
+        skips["unavailable"] += 1
+        log.debug(f"niche candidate {vid} skipped (extract error): {str(exc)[:120]}")
+        return None
+    if full.get("live_status") in ("is_live", "is_upcoming"):
+        skips["live"] += 1
+        return None
+    dur = full.get("duration") or 0
+    if dur < min_duration:
+        skips["too_short"] += 1
+        return None
+    up_date = _parse_upload_date(full)
+    if not up_date or up_date < cutoff_date:
+        skips["too_old"] += 1
+        return None
+    lang_ok, matched_lang = _matches_language(full, target_lang)
+    if not lang_ok:
+        skips["wrong_language"] += 1
+        return None
 
-        views = int(full.get("view_count") or cand.get("view_count") or 0)
-        title = full.get("title") or cand.get("title") or vid
-        channel = full.get("channel") or full.get("uploader") or cand.get("channel") or "Unknown"
-        upload_date_str = up_date.strftime("%Y-%m-%d")
-        return {
-            "id": vid,
-            "url": watch_url(vid),
-            "title": title,
-            "channel": channel,
-            "view_count": views,
-            "duration": int(dur),
-            "upload_date": upload_date_str,
-            "language": matched_lang or target_lang,
-            "inspected": inspected,
-        }
+    return {
+        "id": vid,
+        "url": watch_url(vid),
+        "title": full.get("title") or cand.get("title") or vid,
+        "channel": full.get("channel") or full.get("uploader") or cand.get("channel") or "Unknown",
+        "view_count": int(full.get("view_count") or cand.get("view_count") or 0),
+        "duration": int(dur),
+        "upload_date": up_date.strftime("%Y-%m-%d"),
+        "language": matched_lang or target_lang,
+    }
+
+
+def _inspect_niche_candidates(
+    candidates: list[dict],
+    s,
+    log,
+    cutoff_date: date,
+    min_duration: int,
+    target_lang: str,
+    max_inspect: int,
+    skips: Counter,
+) -> dict | None:
+    for inspected, cand in enumerate(candidates[:max_inspect], 1):
+        match = _verify_niche_candidate(cand, s, log, cutoff_date, min_duration, target_lang, skips)
+        if match:
+            return match | {"inspected": inspected}
     return None
 
 
-def find_top_niche_video(niche: str, s, log, out_dir: Path | None = None, min_duration: int = 180,
-                         search_limit: int = 40, max_inspect: int = 15) -> dict:
+def find_top_niche_video(
+    niche: str,
+    s,
+    log,
+    out_dir: Path | None = None,
+    min_duration: int = DEFAULT_MIN_NICHE_DURATION,
+    search_limit: int = DEFAULT_SEARCH_LIMIT,
+    max_inspect: int = DEFAULT_MAX_INSPECT,
+) -> dict:
     """Find the most-viewed recent long-form video in `niche` not yet in `out_dir`."""
     query = (niche or "").strip()
     if not query:
@@ -286,6 +329,7 @@ def fetch_captions(info: dict, s, log) -> tuple[list[dict], str | None]:
 
 
 def parse_json3(data: dict) -> list[dict]:
+    """Convert YouTube json3 caption events into non-overlapping {start, end, text} lines."""
     out = []
     for ev in data.get("events", []):
         if "segs" not in ev or "tStartMs" not in ev:
@@ -342,11 +386,15 @@ def download_section(url: str, start: float, end: float, out: Path, s, log, step
 
 
 def download_audio(url: str, out_dir: Path, s, log, step=None) -> Path:
+    """Download best audio-only track into `out_dir` for Whisper fallback."""
     import yt_dlp
     out_dir.mkdir(parents=True, exist_ok=True)
-    o = _base_opts(s, log) | {"format": "ba[ext=m4a]/ba/b", "outtmpl": str(out_dir / "audio.%(ext)s"),
-                              "progress_hooks": [_hook(step)]}
-    with yt_dlp.YoutubeDL(o) as ydl:
+    opts = _base_opts(s, log) | {
+        "format": "ba[ext=m4a]/ba/b",
+        "outtmpl": str(out_dir / "audio.%(ext)s"),
+        "progress_hooks": [_hook(step)],
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         return Path(ydl.prepare_filename(info))
 
@@ -381,11 +429,18 @@ def _service(s):
 
 
 def upload(path: Path, title: str, description: str, tags: list[str], s, step=None) -> str:
+    """Upload a rendered Shorts MP4 to YouTube and return its Shorts URL."""
     from googleapiclient.http import MediaFileUpload
     yt = _service(s)
-    body = {"snippet": {"title": title[:100], "description": description[:4900], "tags": tags[:30],
-                        "categoryId": s.category_id},
-            "status": {"privacyStatus": s.privacy, "selfDeclaredMadeForKids": False}}
+    body = {
+        "snippet": {
+            "title": title[:100],
+            "description": description[:4900],
+            "tags": tags[:30],
+            "categoryId": s.category_id,
+        },
+        "status": {"privacyStatus": s.privacy, "selfDeclaredMadeForKids": False},
+    }
     media = MediaFileUpload(str(path), mimetype="video/mp4", chunksize=4 * 1024 * 1024, resumable=True)
     req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
     resp = None

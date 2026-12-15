@@ -7,6 +7,7 @@ from openpyxl import load_workbook
 
 
 def read_rows(path: Path) -> list[dict]:
+    """Read non-empty video rows from an optional Excel workbook."""
     if not path or not Path(path).exists():
         return []
     wb = load_workbook(path, read_only=True, data_only=True)
@@ -25,6 +26,7 @@ def read_rows(path: Path) -> list[dict]:
 
 
 def find_account(rows: list[dict], video_id: str) -> str | None:
+    """Return the `yt_account` label matching `video_id`, if present."""
     for r in rows:
         if video_id and video_id in r.get("video_url", ""):
             return r.get("yt_account") or None

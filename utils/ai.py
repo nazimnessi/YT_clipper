@@ -5,74 +5,115 @@ import base64
 import json
 import os
 import re
+from typing import Any, Callable
 
 from pydantic import TypeAdapter, ValidationError
 
 from utils import net
 from utils.retry import retry
 
+VALID_AI_MODES = frozenset({"claude", "gemini", "groq", "auto", "heuristic"})
+NON_RETRYABLE_STATUS = frozenset({400, 401, 403, 404, 422, "model_not_found"})
+
 
 class AIUnavailable(Exception):
-    pass
+    """Raised when no configured AI provider can satisfy the request."""
+
+
+def _has_anthropic_key() -> bool:
+    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
+def _has_gemini_key() -> bool:
+    return bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+
+
+def _has_groq_key() -> bool:
+    return bool(os.environ.get("GROQ_API_KEY"))
 
 
 def _claude(prompt: str, max_tokens: int, model: str) -> str:
     import anthropic
+
     client = anthropic.Anthropic(timeout=180, max_retries=0, **net.anthropic_kwargs())
-    msg = client.messages.create(model=model, max_tokens=max_tokens,
-                                 messages=[{"role": "user", "content": prompt}])
-    return "".join(getattr(b, "text", "") for b in msg.content)
+    msg = client.messages.create(
+        model=model,
+        max_tokens=max_tokens,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    return "".join(getattr(block, "text", "") for block in msg.content)
 
 
 def _gemini(prompt: str, max_tokens: int, model: str) -> str:
     from google import genai
     from google.genai import types
+
     key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     client = genai.Client(api_key=key, **net.genai_kwargs())
     resp = client.models.generate_content(
-        model=model, contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json",
-                                           temperature=0.4, max_output_tokens=max_tokens * 2))
+        model=model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.4,
+            max_output_tokens=max_tokens * 2,
+        ),
+    )
     return resp.text or ""
 
 
 def _claude_with_images(prompt: str, max_tokens: int, model: str, images: list[tuple[str, bytes]]) -> str:
     import anthropic
-    content = [{"type": "text", "text": prompt}]
+
+    content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
     for label, image in images:
         content.extend([
             {"type": "text", "text": label},
-            {"type": "image", "source": {
-                "type": "base64", "media_type": "image/jpeg",
-                "data": base64.b64encode(image).decode("ascii"),
-            }},
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/jpeg",
+                    "data": base64.b64encode(image).decode("ascii"),
+                },
+            },
         ])
     client = anthropic.Anthropic(timeout=180, max_retries=0, **net.anthropic_kwargs())
-    msg = client.messages.create(model=model, max_tokens=max_tokens,
-                                 messages=[{"role": "user", "content": content}])
-    return "".join(getattr(b, "text", "") for b in msg.content)
+    msg = client.messages.create(
+        model=model,
+        max_tokens=max_tokens,
+        messages=[{"role": "user", "content": content}],
+    )
+    return "".join(getattr(block, "text", "") for block in msg.content)
 
 
 def _gemini_with_images(prompt: str, max_tokens: int, model: str, images: list[tuple[str, bytes]]) -> str:
     from google import genai
     from google.genai import types
+
     key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     client = genai.Client(api_key=key, **net.genai_kwargs())
-    contents = [types.Part.from_text(text=prompt)]
+    contents: list[Any] = [types.Part.from_text(text=prompt)]
     for label, image in images:
         contents.extend([
             types.Part.from_text(text=label),
             types.Part.from_bytes(data=image, mime_type="image/jpeg"),
         ])
     resp = client.models.generate_content(
-        model=model, contents=contents,
-        config=types.GenerateContentConfig(response_mime_type="application/json",
-                                           temperature=0.4, max_output_tokens=max_tokens * 2))
+        model=model,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.4,
+            max_output_tokens=max_tokens * 2,
+        ),
+    )
     return resp.text or ""
 
 
 def _groq(prompt: str, max_tokens: int, model: str) -> str:
     from groq import Groq
+
     with Groq(timeout=180, max_retries=0, **net.groq_kwargs()) as client:
         resp = client.chat.completions.create(
             model=model,
@@ -82,17 +123,26 @@ def _groq(prompt: str, max_tokens: int, model: str) -> str:
     return resp.choices[0].message.content or ""
 
 
-PROVIDERS = {
-    "claude": (_claude, lambda: bool(os.environ.get("ANTHROPIC_API_KEY"))),
-    "gemini": (_gemini, lambda: bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))),
-    "groq": (_groq, lambda: bool(os.environ.get("GROQ_API_KEY"))),
+PROVIDERS: dict[str, tuple[Callable[..., str], Callable[[], bool]]] = {
+    "claude": (_claude, _has_anthropic_key),
+    "gemini": (_gemini, _has_gemini_key),
+    "groq": (_groq, _has_groq_key),
 }
 
 
-def model_chain(s) -> list[tuple[str, str]]:
+def _vision_providers() -> dict[str, tuple[Callable[..., str], Callable[[], bool]]]:
+    """Resolve vision providers dynamically so monkeypatching module helpers works in tests."""
+    return {
+        "claude": (_claude_with_images, _has_anthropic_key),
+        "gemini": (_gemini_with_images, _has_gemini_key),
+    }
+
+
+def model_chain(s: Any) -> list[tuple[str, str]]:
+    """Return deduplicated (provider, model) pairs permitted by `s.ai`."""
     allowed = {"claude", "gemini", "groq"} if s.ai == "auto" else {s.ai}
-    models = []
-    seen = set()
+    models: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     for entry in s.ai_model_hierarchy:
         provider, separator, model = entry.partition(":")
         if not separator or provider not in PROVIDERS or not model:
@@ -104,112 +154,114 @@ def model_chain(s) -> list[tuple[str, str]]:
     return models
 
 
-def extract_json(text: str):
+def extract_json(text: str) -> Any:
     """Pull the first JSON array/object out of a model reply (handles ```json fences and prose)."""
-    text = re.sub(r"```(?:json)?", "", text)
-    starts = [i for i in (text.find("["), text.find("{")) if i != -1]
+    cleaned = re.sub(r"```(?:json)?", "", text)
+    starts = [i for i in (cleaned.find("["), cleaned.find("{")) if i != -1]
     if not starts:
         raise ValueError("no JSON found in reply")
-    obj, _ = json.JSONDecoder().raw_decode(text[min(starts):])
+    obj, _ = json.JSONDecoder().raw_decode(cleaned[min(starts):])
     return obj
 
 
-def ask_json(prompt: str, schema, s, log, what: str = "AI request", max_tokens: int = 4096):
-    """Try configured models in ranked order. Returns (parsed, provider:model)."""
+def _is_retryable(error: Exception) -> bool:
+    if isinstance(error, (ImportError, ValidationError, ValueError)):
+        return False
+    status = getattr(error, "status_code", getattr(error, "code", None))
+    return status not in NON_RETRYABLE_STATUS
+
+
+def _run_provider_chain(
+    providers: dict[str, tuple[Callable[..., str], Callable[[], bool]]],
+    schema: Any,
+    s: Any,
+    log: Any,
+    what: str,
+    invoke: Callable[[Callable[..., str], str], str],
+    vision: bool = False,
+) -> tuple[Any, str]:
+    """Iterate configured providers in ranked order until one returns schema-valid JSON."""
     adapter = TypeAdapter(schema)
-    if s.ai not in {"claude", "gemini", "groq", "auto", "heuristic"}:
+    if s.ai not in VALID_AI_MODES:
         raise AIUnavailable(f"unsupported AI mode: {s.ai!r}")
     try:
         models = model_chain(s)
-    except ValueError as e:
-        raise AIUnavailable(f"invalid AI model hierarchy: {e}") from e
-    missing_keys = set()
-    for index, (name, model) in enumerate(models):
-        fn, has_key = PROVIDERS[name]
-        if not has_key():
-            if name not in missing_keys:
-                log.info(f"{name}: no API key set, skipping its models")
-                missing_keys.add(name)
-            continue
+    except ValueError as exc:
+        raise AIUnavailable(f"invalid AI model hierarchy: {exc}") from exc
 
-        label = f"{name}:{model}"
-        log.info(f"{what}: trying {label} ({index + 1}/{len(models)})")
-
-        def call():
-            text = fn(prompt, max_tokens, model)
-            log.debug(f"{label} raw reply ({len(text)} chars): {text[:1500]}")
-            return adapter.validate_python(extract_json(text))
-
-        def retryable(error):
-            if isinstance(error, (ImportError, ValidationError, ValueError)):
-                return False
-            status = getattr(error, "status_code", getattr(error, "code", None))
-            return status not in (400, 401, 403, 404, 422, "model_not_found")
-
-        try:
-            result = retry(call, attempts=3, log=log, what=f"{what} via {label}", retry_if=retryable)
-            log.info(f"{what}: answered by {label}")
-            return result, label
-        except ImportError as e:
-            log.warning(f"{label}: library not installed ({e})")
-        except (ValidationError, ValueError) as e:
-            log.warning(f"{label}: reply was not valid JSON for this request: {str(e)[:300]}")
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"{label}: failed after retries: {str(e)[:300]}")
-    raise AIUnavailable(f"no AI provider could answer ({what})")
-
-
-def ask_json_with_images(prompt: str, images: list[tuple[str, bytes]], schema, s, log,
-                         what: str = "AI request", max_tokens: int = 4096):
-    """Ask configured vision-capable providers in rank order; Groq is skipped."""
-    adapter = TypeAdapter(schema)
-    if s.ai not in {"claude", "gemini", "groq", "auto", "heuristic"}:
-        raise AIUnavailable(f"unsupported AI mode: {s.ai!r}")
-    try:
-        models = model_chain(s)
-    except ValueError as e:
-        raise AIUnavailable(f"invalid AI model hierarchy: {e}") from e
-
-    multimodal = {
-        "claude": (_claude_with_images, lambda: bool(os.environ.get("ANTHROPIC_API_KEY"))),
-        "gemini": (_gemini_with_images,
-                   lambda: bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))),
-    }
-    compatible = [(name, model) for name, model in models if name in multimodal]
-    if not compatible:
+    eligible = [(name, model) for name, model in models if name in providers]
+    if vision and not eligible:
         raise AIUnavailable(f"no vision-capable provider is configured ({what}); use Claude or Gemini")
 
-    missing_keys = set()
-    for index, (name, model) in enumerate(compatible):
-        fn, has_key = multimodal[name]
+    missing_keys: set[str] = set()
+    for index, (name, model) in enumerate(eligible):
+        fn, has_key = providers[name]
         if not has_key():
             if name not in missing_keys:
-                log.info(f"{name}: no API key set, skipping its vision models")
+                suffix = "its vision models" if vision else "its models"
+                log.info(f"{name}: no API key set, skipping {suffix}")
                 missing_keys.add(name)
             continue
 
         label = f"{name}:{model}"
-        log.info(f"{what}: trying vision model {label} ({index + 1}/{len(compatible)})")
+        kind = "vision model " if vision else ""
+        log.info(f"{what}: trying {kind}{label} ({index + 1}/{len(eligible)})")
 
-        def call():
-            text = fn(prompt, max_tokens, model, images)
-            log.debug(f"{label} raw reply ({len(text)} chars): {text[:1500]}")
+        def call(provider_fn: Callable[..., str] = fn, model_name: str = model, tag: str = label) -> Any:
+            text = invoke(provider_fn, model_name)
+            log.debug(f"{tag} raw reply ({len(text)} chars): {text[:1500]}")
             return adapter.validate_python(extract_json(text))
 
-        def retryable(error):
-            if isinstance(error, (ImportError, ValidationError, ValueError)):
-                return False
-            status = getattr(error, "status_code", getattr(error, "code", None))
-            return status not in (400, 401, 403, 404, 422, "model_not_found")
-
         try:
-            result = retry(call, attempts=3, log=log, what=f"{what} via {label}", retry_if=retryable)
+            result = retry(call, attempts=3, log=log, what=f"{what} via {label}", retry_if=_is_retryable)
             log.info(f"{what}: answered by {label}")
             return result, label
-        except ImportError as e:
-            log.warning(f"{label}: library not installed ({e})")
-        except (ValidationError, ValueError) as e:
-            log.warning(f"{label}: reply was not valid JSON for this request: {str(e)[:300]}")
-        except Exception as e:  # noqa: BLE001
-            log.warning(f"{label}: failed after retries: {str(e)[:300]}")
-    raise AIUnavailable(f"no vision-capable AI provider could answer ({what})")
+        except ImportError as exc:
+            log.warning(f"{label}: library not installed ({exc})")
+        except (ValidationError, ValueError) as exc:
+            log.warning(f"{label}: reply was not valid JSON for this request: {str(exc)[:300]}")
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"{label}: failed after retries: {str(exc)[:300]}")
+
+    kind_err = "vision-capable " if vision else ""
+    raise AIUnavailable(f"no {kind_err}AI provider could answer ({what})")
+
+
+def ask_json(
+    prompt: str,
+    schema: Any,
+    s: Any,
+    log: Any,
+    what: str = "AI request",
+    max_tokens: int = 4096,
+) -> tuple[Any, str]:
+    """Try configured models in ranked order. Returns (parsed, provider:model)."""
+    return _run_provider_chain(
+        PROVIDERS,
+        schema,
+        s,
+        log,
+        what,
+        lambda fn, model: fn(prompt, max_tokens, model),
+    )
+
+
+def ask_json_with_images(
+    prompt: str,
+    images: list[tuple[str, bytes]],
+    schema: Any,
+    s: Any,
+    log: Any,
+    what: str = "AI request",
+    max_tokens: int = 4096,
+) -> tuple[Any, str]:
+    """Ask configured vision-capable providers in rank order; Groq is skipped."""
+    return _run_provider_chain(
+        _vision_providers(),
+        schema,
+        s,
+        log,
+        what,
+        lambda fn, model: fn(prompt, max_tokens, model, images),
+        vision=True,
+    )

@@ -70,6 +70,7 @@ If none of these keys is set, the free heuristic picks the clips. It works, but 
 ```powershell
 python main.py --url "https://youtu.be/k8W0Eb7sKss"
 python main.py --niche "AI news" --upload
+python main.py --upload k8W0Eb7sKss
 ```
 
 If you don't give `--url`, the script checks `--niche` (or `NICHE` in `.env`) to automatically pick the most-viewed English long-form video (`>= 3 min`) from the last 7 days that isn't already in `data/`. Otherwise it uses the **first row of `input_video.xlsx`**:
@@ -99,7 +100,7 @@ If you don't give `--url`, the script checks `--niche` (or `NICHE` in `.env`) to
 | `--whisper-model` | small | `tiny` / `base` / `small` / `medium` / `large-v3` |
 | `--whisper-device` | auto | `auto` / `cpu` / `cuda` |
 | `--language` | auto | spoken language, for example `en`, `hi`, `ml` |
-| `--upload` | **off** | upload the finished clips to YouTube |
+| `--upload` `[VIDEO_ID]` | **off** | upload finished clips, or pass a video ID / data folder (e.g. `--upload Dfed73riaCA`) to upload already-rendered clips |
 | `--privacy` | public | privacy setting when uploading |
 | `--out` | data | output folder |
 | `--cookies-from-browser` | – | `chrome` / `edge` / `firefox`, if YouTube says "confirm you're not a bot" |
@@ -159,6 +160,7 @@ python main.py --url "https://youtu.be/ID" --ai gemini --whisper-model base
 python main.py --url "https://youtu.be/ID" --ai groq
 python main.py --url "https://youtu.be/ID" --upload --privacy unlisted
 python main.py --niche "tech news" --upload
+python main.py --upload Dfed73riaCA
 ```
 
 ### Run a single step (for testing or re-doing one part)

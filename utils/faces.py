@@ -61,7 +61,8 @@ class FaceDetector:
     def available(self) -> bool:
         return self.yunet is not None or self.haar is not None
 
-    def detect(self, frame):
+    def detect(self, frame) -> list[tuple[float, float, float, float, float]]:
+        """Detect faces in `frame` and return `(x, y, w, h, score)` in frame pixels."""
         h, w = frame.shape[:2]
         scale = min(1.0, self.work_width / w)
         small = cv2.resize(frame, (int(w * scale), int(h * scale))) if scale < 1 else frame

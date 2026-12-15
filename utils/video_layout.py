@@ -151,7 +151,11 @@ def classify_video(info: dict) -> str:
     return winners[0] if len(winners) == 1 else "general"
 
 
-def face_elements(samples: list[list], height: int, frame_width: int | None = None) -> list[tuple[float, float, float, float]]:
+def face_elements(
+    samples: list[list],
+    height: int,
+    frame_width: int | None = None,
+) -> list[tuple[float, float, float, float]]:
     """Return median face boxes ordered left-to-right across the shot."""
     valid = [[face for face in sample if face[3] >= 0.07 * height and face[4] >= 0.6]
              for sample in samples]
@@ -220,6 +224,7 @@ def _face_crop(face, width: int, height: int, aspect: float) -> list[int]:
 
 
 def choose_layout(video_type: str, face_count: int) -> str | None:
+    """Pick the best layout template name for `video_type` given detected `face_count`."""
     if video_type in ("podcast", "interview"):
         if face_count >= 2:
             return LAYOUTS[video_type]["default_layout"]
@@ -235,7 +240,8 @@ def choose_layout(video_type: str, face_count: int) -> str | None:
     return LAYOUTS[video_type]["default_layout"]
 
 
-def compose_regions(video_type: str, layout_name: str, faces, width: int, height: int) -> list[dict] | None:
+def compose_regions(video_type: str, layout_name: str, faces: list, width: int, height: int) -> list[dict] | None:
+    """Resolve pixel crop coordinates for each region in `layout_name`."""
     template = LAYOUTS[video_type]["layouts"][layout_name]["regions"]
     regions = []
     for region in template:
