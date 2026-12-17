@@ -5,7 +5,7 @@
     python main.py --url ... --upload    # also upload (OFF by default)
     python main.py --help                # all options
 
-Steps:  ingest -> highlight -> (per clip) fetch -> transcribe -> frame -> render [-> publish]
+Steps:  ingest -> highlight -> (per clip) fetch -> transcribe -> frame -> render -> [final: publish]
 Re-running the same command resumes from where it stopped (use --force to redo everything).
 """
 from __future__ import annotations
@@ -37,8 +37,12 @@ from utils.progress import WEIGHTS, Pipeline, total_weight
 from utils.youtube import find_top_niche_video, video_id, watch_url
 
 log = logs.get("main")
-CLIP_STEPS = [("fetch", fetch.run), ("transcribe", transcribe.run), ("frame", frame.run),
-              ("render", render.run), ("publish", publish.run)]
+CLIP_STEPS = [
+    ("fetch", fetch.run),
+    ("transcribe", transcribe.run),
+    ("frame", frame.run),
+    ("render", render.run),
+]
 
 
 def clips_to_download(value: str | None = None) -> int | None:
@@ -200,12 +204,10 @@ def _clip_result_record(job: Job, clip: dict, s, status: str = "ok", error: str 
 
 
 def _process_clip(job: Job, clip: dict, s, pipe: Pipeline, timings: dict[str, float]) -> dict:
-    """Run all per-clip pipeline steps and return the summary record."""
+    """Run all non-upload per-clip pipeline steps and return the summary record."""
     n = clip["index"]
-    status, error = "ok", None
+    status, error = ("rendered (pending upload)" if s.upload else "ok"), None
     for i, (name, fn) in enumerate(CLIP_STEPS):
-        if name == "publish" and not s.upload:
-            continue
         try:
             _timed(timings, name, fn, job, clip)
         except KeyboardInterrupt:
@@ -215,10 +217,63 @@ def _process_clip(job: Job, clip: dict, s, pipe: Pipeline, timings: dict[str, fl
             log.debug(traceback.format_exc())
             job.state.mark(f"clip_{n}.{name}", status="failed", error=str(e)[:500])
             status, error = f"failed at {name}", first_line(e)[:200]
-            rest = [x for x, _ in CLIP_STEPS[i + 1:] if x != "publish" or s.upload]
-            pipe.done += sum(WEIGHTS[x] for x in rest)  # keep the ETA honest
+            rest_weight = sum(WEIGHTS[x] for x, _ in CLIP_STEPS[i + 1:])
+            if s.upload:
+                rest_weight += WEIGHTS["publish"]
+            pipe.done += rest_weight  # keep the ETA honest
             break
     return _clip_result_record(job, clip, s, status=status, error=error)
+
+
+def _is_upload_limit_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return "uploadLimitExceeded" in msg or "quotaExceeded" in msg
+
+
+def _publish_clips(
+    job: Job,
+    items: list[dict],
+    s,
+    pipe: Pipeline,
+    timings: dict[str, float],
+    results: list[dict],
+    save_results,
+    result_indices: dict[int, int] | None = None,
+) -> None:
+    """Upload rendered clips as the final step, stopping early on YouTube upload/quota limits."""
+    def store(clip_index: int, rec: dict) -> None:
+        if result_indices is not None and clip_index in result_indices:
+            results[result_indices[clip_index]] = rec
+        else:
+            results.append(rec)
+
+    for idx, item in enumerate(items):
+        n = item["index"]
+        status, error = "ok", None
+        try:
+            _timed(timings, "publish", publish.run, job, item)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.error(f"clip {n}: publish failed: {first_line(e)[:300]}")
+            log.debug(traceback.format_exc())
+            job.state.mark(f"clip_{n}.publish", status="failed", error=str(e)[:500])
+            status, error = "failed at publish", first_line(e)[:200]
+            store(n, _clip_result_record(job, item, s, status=status, error=error))
+            save_results()
+            if _is_upload_limit_error(e):
+                log.warning(
+                    f"YouTube upload limit reached - stopping remaining uploads "
+                    f"(resume later with --upload {job.video_id})"
+                )
+                for rem in items[idx + 1:]:
+                    pipe.done += WEIGHTS["publish"]
+                    store(rem["index"], _clip_result_record(job, rem, s, status="skipped (upload limit)"))
+                save_results()
+                break
+            continue
+        store(n, _clip_result_record(job, item, s, status=status, error=error))
+        save_results()
 
 
 def _load_rendered_clips(job: Job) -> list[dict]:
@@ -265,21 +320,8 @@ def _run_upload_only(
     log.info(f"upload-only mode: uploading {total_clips} rendered clip(s) from {job.folder}")
     with Pipeline(console, max(1, total_clips * WEIGHTS["publish"])) as pipe:
         job.pipe = pipe
-        for clip in clips:
-            n = clip["index"]
-            item = clip | {"progress_total": total_clips}
-            status, error = "ok", None
-            try:
-                _timed(timings, "publish", publish.run, job, item)
-            except KeyboardInterrupt:
-                raise
-            except Exception as e:  # noqa: BLE001
-                log.error(f"clip {n}: publish failed: {first_line(e)[:300]}")
-                log.debug(traceback.format_exc())
-                job.state.mark(f"clip_{n}.publish", status="failed", error=str(e)[:500])
-                status, error = "failed at publish", first_line(e)[:200]
-            results.append(_clip_result_record(job, item, s, status=status, error=error))
-            save_results()
+        items = [clip | {"progress_total": total_clips} for clip in clips]
+        _publish_clips(job, items, s, pipe, timings, results, save_results)
 
 
 def _run_pipeline(
@@ -289,7 +331,7 @@ def _run_pipeline(
     results: list[dict],
     save_results,
 ) -> None:
-    """Execute ingest, highlight planning, and per-clip processing with progress tracking."""
+    """Execute ingest, highlight, per-clip rendering, and final upload step."""
     with Pipeline(console, total_weight(s.clips, s.upload)) as pipe:
         job.pipe = pipe
         _timed(timings, "ingest", ingest.run, job)
@@ -308,10 +350,20 @@ def _run_pipeline(
             log.info(f"processing first {len(clips)} clip(s) (CLIPS_TO_DOWNLOAD={clip_limit})")
         pipe.set_total(total_weight(len(clips), s.upload))
 
+        ready_to_upload: list[dict] = []
+        result_indices: dict[int, int] = {}
         for clip in clips:
-            rec = _process_clip(job, clip | {"progress_total": total_clips}, s, pipe, timings)
+            item = clip | {"progress_total": total_clips}
+            rec = _process_clip(job, item, s, pipe, timings)
+            result_indices[clip["index"]] = len(results)
             results.append(rec)
+            if rec["status"] == "rendered (pending upload)":
+                ready_to_upload.append(item)
             save_results()
+
+        if s.upload and ready_to_upload:
+            log.info(f"final step: uploading {len(ready_to_upload)} rendered clip(s) to YouTube")
+            _publish_clips(job, ready_to_upload, s, pipe, timings, results, save_results, result_indices)
 
 
 def main() -> None:

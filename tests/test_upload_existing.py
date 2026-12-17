@@ -5,8 +5,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from main import _load_rendered_clips, _resolve_upload_folder, _run_upload_only, resolve_input
 from pydantic import ValidationError
+
+from main import _load_rendered_clips, _resolve_upload_folder, _run_pipeline, _run_upload_only, resolve_input
 from utils.config import load_settings
 from utils.job import Job
 
@@ -155,6 +156,58 @@ class UploadExistingFlowTests(unittest.TestCase):
             self.assertEqual(results[0]["status"], "ok")
             self.assertEqual(results[0]["url"], "https://youtube.com/shorts/up123")
             self.assertEqual(saved_calls, [1])
+
+    def test_pipeline_renders_all_clips_before_uploading_and_stops_on_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            folder = out / "vidTest1234"
+            s = SimpleNamespace(clips=3, upload=True, upload_video=None, privacy="public")
+            job = Job(
+                settings=s,
+                url="https://www.youtube.com/watch?v=vidTest1234",
+                video_id="vidTest1234",
+                folder=folder,
+            )
+            planned = [
+                {"index": 1, "title": "One", "start": 0, "end": 30},
+                {"index": 2, "title": "Two", "start": 30, "end": 60},
+                {"index": 3, "title": "Three", "start": 60, "end": 90},
+            ]
+            events: list[tuple[str, int]] = []
+
+            def fake_step(name):
+                def _run(j, clip):
+                    events.append((name, clip["index"]))
+                return _run
+
+            def fake_publish(j, clip):
+                events.append(("publish", clip["index"]))
+                if clip["index"] == 2:
+                    raise RuntimeError("uploadLimitExceeded: user has exceeded uploads")
+
+            timings: dict[str, float] = {"ingest": 0.0, "highlight": 0.0, "publish": 0.0}
+            for step_name in ("fetch", "transcribe", "frame", "render"):
+                timings[step_name] = 0.0
+            results: list[dict] = []
+
+            fake_steps = [
+                ("fetch", fake_step("fetch")),
+                ("transcribe", fake_step("transcribe")),
+                ("frame", fake_step("frame")),
+                ("render", fake_step("render")),
+            ]
+            with patch("main.CLIP_STEPS", fake_steps), \
+                    patch("main.ingest.run", lambda j: None), \
+                    patch("main.highlight.run", return_value=planned), \
+                    patch("main.clips_to_download", return_value=None), \
+                    patch("main.publish.run", side_effect=fake_publish):
+                _run_pipeline(job, s, timings, results, lambda: None)
+
+            render_indices = [i for i, (ev, _) in enumerate(events) if ev == "render"]
+            publish_indices = [i for i, (ev, _) in enumerate(events) if ev == "publish"]
+            self.assertGreater(min(publish_indices), max(render_indices))
+            self.assertEqual([c for ev, c in events if ev == "publish"], [1, 2])
+            self.assertEqual([r["status"] for r in results], ["ok", "failed at publish", "skipped (upload limit)"])
 
 
 if __name__ == "__main__":
