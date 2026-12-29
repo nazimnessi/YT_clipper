@@ -3,6 +3,7 @@ logs/
 models/
 .env
 client_secret.json
+worker_state.json
 token.json
 __pycache__/
 .venv/
