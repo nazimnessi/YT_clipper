@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -97,6 +98,15 @@ def resolve_input(s):
         account = s.yt_account or info.get("yt_account") or excel.find_account(rows, vid)
         niche_pick = _load_json_dict(folder / "niche_pick.json")
         return url, vid, account, niche_pick
+    if getattr(s, "input_video", None):
+        if s.niche:
+            log.info("--input provided; ignoring niche setting")
+        local_path = Path(s.input_video)
+        if not local_path.is_file():
+            raise SystemExit(f"Input video not found: {local_path}")
+        vid = re.sub(r"[^A-Za-z0-9._-]+", "_", local_path.stem).strip("_") or "local_video"
+        account = s.yt_account or excel.find_account(rows, vid)
+        return str(local_path.resolve()), vid, account, niche_pick
     if url:
         if s.niche:
             log.info("--url provided; ignoring niche setting")
@@ -132,7 +142,7 @@ def banner(
         t.add_row("Mode", f"Upload existing ({job_folder or (s.out / vid)})")
     if niche_pick:
         t.add_row("Niche", f"{niche_pick['niche']} (top in last {s.niche_days}d, {s.niche_language})")
-    t.add_row("Video", watch_url(vid))
+    t.add_row("Video", str(s.input_video) if getattr(s, "input_video", None) else watch_url(vid))
     t.add_row("YT account", account or "-")
     if not getattr(s, "upload_video", None):
         clips_desc = "All (full video, skip intro)" if s.all_clips else str(s.clips)

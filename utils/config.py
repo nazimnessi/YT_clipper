@@ -53,6 +53,7 @@ class Settings(BaseModel):
 
     # input
     url: Optional[str] = None
+    input_video: Optional[Path] = None
     excel: Path = Path("input_video.xlsx")
     yt_account: Optional[str] = None       # read from Excel, for reference only
     niche: Optional[str] = None
@@ -157,6 +158,7 @@ def build_parser(standalone: bool = False) -> argparse.ArgumentParser:
         argument_default=suppress,
     )
     p.add_argument("--url", help="YouTube video URL")
+    p.add_argument("--input", dest="input_video", type=Path, help="local video file path (e.g. input/video.mp4)")
     p.add_argument("--excel", type=Path, help="input Excel (default input_video.xlsx)")
     p.add_argument("--niche", help="YouTube niche/topic to auto-pick the top recent video")
     p.add_argument("--niche-days", dest="niche_days", type=int,

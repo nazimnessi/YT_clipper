@@ -4,6 +4,8 @@ Output: clip_N/source.mp4 and clip.json {section_start, section_end, section_dur
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from utils import ffmpeg
 from utils import log as logs
 from utils import youtube as yt
@@ -35,9 +37,26 @@ def run(job, clip: dict) -> None:
     a = max(0.0, clip["start"] - s.pad_sec)
     b = min(duration, clip["end"] + s.pad_sec)
     with job.pipe.step("fetch", clip_label(clip)) as step:
-        log.info(f"clip {n}: downloading {a:.1f}-{b:.1f}s")
-        retry(lambda: yt.download_section(job.url, a, b, out, s, log, step=step), attempts=3, log=log,
-              what=f"download clip {n}")
+        local_path = Path(s.input_video) if getattr(s, "input_video", None) else Path(job.url)
+        if getattr(s, "input_video", None) or local_path.is_file():
+            log.info(f"clip {n}: cutting {a:.1f}-{b:.1f}s from {local_path.name}")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            ffmpeg.run(
+                [
+                    "-ss", f"{a:.3f}",
+                    "-i", str(local_path),
+                    "-t", f"{b - a:.3f}",
+                    "-c", "copy",
+                    "-avoid_negative_ts", "make_zero",
+                    str(out),
+                ],
+                duration=b - a,
+                log=log,
+            )
+        else:
+            log.info(f"clip {n}: downloading {a:.1f}-{b:.1f}s")
+            retry(lambda: yt.download_section(job.url, a, b, out, s, log, step=step), attempts=3, log=log,
+                  what=f"download clip {n}")
         info = ffmpeg.probe(out)
     if info["duration"] < (b - a) * 0.5:
         raise RuntimeError(f"downloaded clip is too short ({info['duration']:.1f}s, expected {b - a:.1f}s)")

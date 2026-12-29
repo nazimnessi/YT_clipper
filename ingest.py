@@ -5,6 +5,9 @@ Output: info.json, captions.json, heatmap.json, comments.json
 """
 from __future__ import annotations
 
+from pathlib import Path
+
+from utils import ffmpeg
 from utils import log as logs
 from utils import youtube as yt
 from utils.retry import retry
@@ -41,6 +44,33 @@ def run(job) -> None:
         with job.pipe.step("ingest", "(cached)"):
             return
     with job.pipe.step("ingest", "video details", total=4) as step:
+        local_path = Path(s.input_video) if getattr(s, "input_video", None) else Path(job.url)
+        if getattr(s, "input_video", None) or local_path.is_file():
+            probed = ffmpeg.probe(local_path)
+            info = {
+                "id": job.video_id,
+                "title": local_path.stem,
+                "channel": "local",
+                "duration": probed["duration"],
+                "webpage_url": str(local_path.resolve()),
+                "heatmap": [],
+                "comments": [],
+                "chapters": [],
+            }
+            step.update(completed=1, label="saving details")
+            meta = _save_ingest_metadata(job, info, s)
+
+            step.update(completed=2, label="transcribing local video")
+            from transcribe import transcribe_file
+
+            full, lang = transcribe_file(local_path, s, step=step)
+            segs = [{"start": x["start"], "end": x["end"], "text": x["text"]} for x in full]
+            if lang:
+                meta["language"] = meta.get("language") or lang
+            job.save(meta, "info.json")
+            job.save(segs, "captions.json")
+            job.state.mark("ingest")
+            return
         try:
             info = retry(
                 lambda: yt.extract_info(job.url, s, log, comments=True),
