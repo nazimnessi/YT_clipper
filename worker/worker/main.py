@@ -85,7 +85,13 @@ def run_worker():
                 state.set_status(WorkerStatus.BUSY, job_id=job_id)
                 _safe_update_supabase("update progress", supabase_client.update_progress, job_id, 10)
 
-                result = job_handler.execute(job)
+                user_id = job.get("user_id")
+                user_engine_settings = (
+                    supabase_client.get_user_engine_settings(str(user_id))
+                    if user_id
+                    else {}
+                )
+                result = job_handler.execute(job, engine_settings=user_engine_settings)
 
                 if result["success"]:
                     logger.info("Job succeeded: %s", job_id)

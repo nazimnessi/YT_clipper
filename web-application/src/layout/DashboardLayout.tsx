@@ -1,5 +1,5 @@
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, LogOut, Scissors } from 'lucide-react';
+import { LayoutDashboard, LogOut, Scissors, Settings } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -14,7 +14,7 @@ import { useAuth } from '../auth/AuthContext';
 
 const navItems = [
   { to: '/jobs', label: 'Jobs', icon: LayoutDashboard },
-  // Future nav items (Clips, Channels, Settings) can be added here.
+  { to: '/settings', label: 'Settings', icon: Settings },
 ];
 
 function getInitials(email: string): string {

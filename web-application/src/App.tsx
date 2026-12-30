@@ -4,6 +4,8 @@ import { ProtectedLayout } from './auth/ProtectedLayout';
 import { DashboardLayout } from './layout/DashboardLayout';
 import { LoginPage } from './pages/LoginPage';
 import { JobsPage } from './pages/JobsPage';
+import { CreateJobPage } from './pages/CreateJobPage';
+import { SettingsPage } from './pages/SettingsPage';
 import { FullPageLoader } from './components/FullPageLoader';
 
 function LoginRoute() {
@@ -29,6 +31,8 @@ export default function App() {
           <Route element={<ProtectedLayout />}>
             <Route element={<DashboardLayout />}>
               <Route path="/jobs" element={<JobsPage />} />
+              <Route path="/jobs/new" element={<CreateJobPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
             </Route>
           </Route>
           <Route path="*" element={<Navigate to="/jobs" replace />} />

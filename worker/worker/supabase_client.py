@@ -77,3 +77,22 @@ class SupabaseJobClient:
                 "completed_at": _utc_now_iso(),
             }
         ).eq("id", job_id).execute()
+
+    def get_user_engine_settings(self, user_id: str) -> dict[str, Any]:
+        """Fetch a user's persistent engine_settings JSONB, or {} if none."""
+        if not user_id:
+            return {}
+        try:
+            response = (
+                self.client.table("engine_settings")
+                .select("settings")
+                .eq("user_id", user_id)
+                .maybe_single()
+                .execute()
+            )
+            data = response.data if response else None
+            if isinstance(data, dict) and isinstance(data.get("settings"), dict):
+                return data["settings"]
+        except Exception:
+            logger.exception("Failed to fetch engine_settings for user %s", user_id)
+        return {}
