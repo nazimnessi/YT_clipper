@@ -199,12 +199,12 @@ def _run_provider_chain(
         if not has_key():
             if name not in missing_keys:
                 suffix = "its vision models" if vision else "its models"
-                log.info(f"{name}: no API key set, skipping {suffix}")
+                log.debug(f"{name}: no API key set, skipping {suffix}")
                 missing_keys.add(name)
             continue
 
         label = f"{name}:{model}"
-        kind = "vision model " if vision else ""
+        kind = "vision " if vision else ""
         log.info(f"{what}: trying {kind}{label} ({index + 1}/{len(eligible)})")
 
         def call(provider_fn: Callable[..., str] = fn, model_name: str = model, tag: str = label) -> Any:
@@ -217,14 +217,33 @@ def _run_provider_chain(
             log.info(f"{what}: answered by {label}")
             return result, label
         except ImportError as exc:
-            log.warning(f"{label}: library not installed ({exc})")
+            log.warning(f"{what}: {label} skipped (library not installed)")
+            log.debug(f"{label} import error: {exc}")
         except (ValidationError, ValueError) as exc:
-            log.warning(f"{label}: reply was not valid JSON for this request: {str(exc)[:300]}")
+            log.warning(f"{what}: {label} failed (invalid JSON)")
+            log.debug(f"{label} JSON error: {exc}")
         except Exception as exc:  # noqa: BLE001
-            log.warning(f"{label}: failed after retries: {str(exc)[:300]}")
+            log.warning(f"{what}: {label} failed ({_short_error(exc)})")
+            log.debug(f"{label} full error: {exc}")
 
     kind_err = "vision-capable " if vision else ""
     raise AIUnavailable(f"no {kind_err}AI provider could answer ({what})")
+
+
+def _short_error(exc: Exception) -> str:
+    """Return a concise 1-line reason for an AI provider error."""
+    msg = str(exc)
+    low = msg.lower()
+    if "429" in msg or "resource_exhausted" in low or "quota" in low:
+        return "429 quota/rate limit"
+    if "404" in msg or "not_found" in low or "model_not_found" in low:
+        return "404 model not found"
+    if "503" in msg or "unavailable" in low:
+        return "503 service unavailable"
+    if "timeout" in low or "timed out" in low:
+        return "timeout"
+    first_line = msg.splitlines()[0] if msg else type(exc).__name__
+    return first_line[:80]
 
 
 def ask_json(

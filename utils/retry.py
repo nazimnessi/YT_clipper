@@ -19,6 +19,6 @@ def retry(fn, attempts: int = 3, base_delay: float = 2.0, log=None, what: str = 
             if i < attempts:
                 delay = base_delay * 2 ** (i - 1)
                 if log:
-                    log.warning(f"{what} failed (attempt {i}/{attempts}): {str(e)[:200]} - retrying in {delay:.0f}s")
+                    log.debug(f"{what} failed (attempt {i}/{attempts}): {str(e)[:200]} - retrying in {delay:.0f}s")
                 time.sleep(delay)
     raise last

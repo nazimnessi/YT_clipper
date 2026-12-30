@@ -158,6 +158,31 @@ def banner(
     console.print(Panel(t, title="YouTube Clipper", expand=False))
 
 
+def ingest_summary_table(job: Job, s) -> None:
+    """Print a structured summary table of the ingested video and run settings."""
+    info = _load_json_dict(job.path("info.json")) or {}
+    heatmap = job.load("heatmap.json") if job.path("heatmap.json").exists() else []
+    comments = job.load("comments.json") if job.path("comments.json").exists() else []
+    clip_limit = clips_to_download()
+    clips_desc = "All" if s.all_clips else str(s.clips)
+    if clip_limit is not None:
+        clips_desc = f"{clip_limit} (limit from {clips_desc})"
+
+    t = Table(title="Input & Run Summary", show_header=True, header_style="bold cyan")
+    t.add_column("Field", style="bold")
+    t.add_column("Value", overflow="fold")
+    t.add_row("Video URL", str(info.get("webpage_url") or getattr(s, "input_video", None) or watch_url(job.vid)))
+    t.add_row("Video Name", str(info.get("title") or "-"))
+    t.add_row("Channel", str(info.get("channel") or "-"))
+    t.add_row("Duration", f"{(info.get('duration') or 0) / 60:.1f} min")
+    t.add_row("Clips", f"{clips_desc} ({s.min_sec:.0f}-{s.max_sec:.0f}s, layout {s.layout})")
+    t.add_row("Heatmap", "yes" if heatmap else "no")
+    t.add_row("Comments", str(len(comments)))
+    t.add_row("Chapters", str(len(info.get("chapters") or [])))
+    t.add_row("AI", f"{s.ai} ({len(s.ai_model_hierarchy)} ranked models)")
+    console.print(t)
+
+
 def first_line(e: Exception) -> str:
     """Return the first non-empty line of `e` or its class name."""
     return (str(e).splitlines() or [type(e).__name__])[0]
@@ -345,6 +370,7 @@ def _run_pipeline(
     with Pipeline(console, total_weight(s.clips, s.upload)) as pipe:
         job.pipe = pipe
         _timed(timings, "ingest", ingest.run, job)
+        ingest_summary_table(job, s)
         clips = _timed(timings, "highlight", highlight.run, job)
         if not clips:
             message = "No clips were selected: no usable highlights matched the configured clip length."
