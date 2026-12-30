@@ -1,15 +1,17 @@
-
-import sys
-import time
 import logging
+import signal
+import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from worker.config import config
 from worker.identity import get_worker_identity
-from worker.state import WorkerState, WorkerStatus
 from worker.job_handler import JobHandler
+from worker.state import WorkerState, WorkerStatus
+from worker.supabase_client import SupabaseJobClient
+
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL.upper(), logging.INFO),
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -19,62 +21,101 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _safe_update_supabase(action_name: str, fn, *args, **kwargs) -> None:
+    """Run a Supabase status update without crashing the worker loop on network errors."""
+    try:
+        fn(*args, **kwargs)
+    except Exception:
+        logger.exception("Failed to %s in Supabase", action_name)
+
+
 def run_worker():
     state = WorkerState()
     job_handler = JobHandler()
+    stop_event = threading.Event()
+
+    def _handle_shutdown(signum, _frame):
+        logger.info("Shutdown signal (%s) received. Finishing current work...", signum)
+        stop_event.set()
+        state.set_status(WorkerStatus.STOPPING)
+
+    signal.signal(signal.SIGINT, _handle_shutdown)
+    signal.signal(signal.SIGTERM, _handle_shutdown)
 
     try:
         identity = get_worker_identity()
-
+        worker_id = identity["worker_id"]
         state.set_status(WorkerStatus.STARTING)
 
         logger.info("=" * 45)
         logger.info("YouTube Clipper Worker Starting")
         logger.info("=" * 45)
-
-        logger.info("Worker ID: %s", identity["worker_id"])
+        logger.info("Worker ID: %s", worker_id)
         logger.info("Worker Name: %s", identity["worker_name"])
+        logger.info("Poll Interval: %ss", config.POLL_INTERVAL)
 
+        supabase_client = SupabaseJobClient()
         state.set_status(WorkerStatus.IDLE)
 
-        test_jobs = [
-            {
-                "id": "prod-job-001",
-                "type": "clip_video",
-                "payload": {
-                    "settings": {
-                        "url": "https://www.youtube.com/watch?v=7wul_ifI1c4",
-                        "upload": True,
-                    }
-                },
-            },
-        ]
+        backoff = config.POLL_INTERVAL
+        max_backoff = 60
 
-        for job in test_jobs:
+        while not stop_event.is_set():
             try:
-                state.set_status(
-                    WorkerStatus.BUSY,
-                    job_id=job["id"]
+                job = supabase_client.claim_next_job(worker_id)
+                backoff = config.POLL_INTERVAL
+            except Exception as exc:
+                logger.error(
+                    "Supabase connection/poll error: %s. Retrying in %ss...",
+                    exc,
+                    backoff,
                 )
+                stop_event.wait(backoff)
+                backoff = min(backoff * 2, max_backoff)
+                continue
+
+            if not job:
+                stop_event.wait(config.POLL_INTERVAL)
+                continue
+
+            job_id = str(job["id"])
+            logger.info("Claimed job %s (%s)", job_id, job.get("video_url", ""))
+
+            try:
+                state.set_status(WorkerStatus.BUSY, job_id=job_id)
+                _safe_update_supabase("update progress", supabase_client.update_progress, job_id, 10)
 
                 result = job_handler.execute(job)
 
                 if result["success"]:
-                    logger.info("Job succeeded: %s", job["id"])
-                else:
-                    logger.error(
-                        "Job failed: %s (%s)",
-                        job["id"],
-                        result.get("message", "unknown error"),
+                    logger.info("Job succeeded: %s", job_id)
+                    _safe_update_supabase(
+                        "mark job completed",
+                        supabase_client.complete_job,
+                        job_id,
+                        result.get("result"),
                     )
-
-            except Exception:
-                logger.exception("Unexpected error while processing job: %s", job["id"])
-
+                else:
+                    err_msg = result.get("message", "unknown error")
+                    logger.error("Job failed: %s (%s)", job_id, err_msg)
+                    _safe_update_supabase(
+                        "mark job failed",
+                        supabase_client.fail_job,
+                        job_id,
+                        err_msg,
+                        result.get("result"),
+                    )
+            except Exception as exc:
+                logger.exception("Unexpected error while processing job: %s", job_id)
+                _safe_update_supabase(
+                    "mark job failed",
+                    supabase_client.fail_job,
+                    job_id,
+                    str(exc),
+                )
             finally:
-                state.set_status(WorkerStatus.IDLE)
-
-        logger.info("All test jobs processed.")
+                if not stop_event.is_set():
+                    state.set_status(WorkerStatus.IDLE)
 
     except KeyboardInterrupt:
         logger.info("Shutdown signal received.")

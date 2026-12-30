@@ -22,6 +22,10 @@ class JobHandler:
 
         try:
             settings = dict(payload.get("settings") or {})
+            if "video_url" in job and "url" not in settings:
+                settings["url"] = job["video_url"]
+            if "upload_to_youtube" in job and "upload" not in settings:
+                settings["upload"] = bool(job["upload_to_youtube"])
             settings.setdefault("upload", False)
 
             job_result = run_job(
