@@ -1,0 +1,39 @@
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { AuthProvider, useAuth } from './auth/AuthContext';
+import { ProtectedLayout } from './auth/ProtectedLayout';
+import { DashboardLayout } from './layout/DashboardLayout';
+import { LoginPage } from './pages/LoginPage';
+import { JobsPage } from './pages/JobsPage';
+import { FullPageLoader } from './components/FullPageLoader';
+
+function LoginRoute() {
+  const { session, loading } = useAuth();
+
+  if (loading) {
+    return <FullPageLoader label="Checking your session…" />;
+  }
+
+  if (session) {
+    return <Navigate to="/jobs" replace />;
+  }
+
+  return <LoginPage />;
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <BrowserRouter>
+        <Routes>
+          <Route path="/login" element={<LoginRoute />} />
+          <Route element={<ProtectedLayout />}>
+            <Route element={<DashboardLayout />}>
+              <Route path="/jobs" element={<JobsPage />} />
+            </Route>
+          </Route>
+          <Route path="*" element={<Navigate to="/jobs" replace />} />
+        </Routes>
+      </BrowserRouter>
+    </AuthProvider>
+  );
+}
