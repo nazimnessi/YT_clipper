@@ -78,6 +78,32 @@ class SupabaseJobClient:
             }
         ).eq("id", job_id).execute()
 
+    def upsert_worker_health(
+        self,
+        user_id: str,
+        worker_id: str,
+        worker_name: str,
+        status: str,
+        current_job_id: Optional[str] = None,
+        started_at: Optional[str] = None,
+    ) -> None:
+        """Register or update worker health status and heartbeat in Supabase."""
+        payload: dict[str, Any] = {
+            "user_id": user_id,
+            "worker_id": worker_id,
+            "worker_name": worker_name,
+            "status": status,
+            "current_job_id": current_job_id,
+            "last_heartbeat": _utc_now_iso(),
+        }
+        if started_at is not None:
+            payload["started_at"] = started_at
+
+        self.client.table("worker_health").upsert(
+            payload,
+            on_conflict="user_id,worker_id",
+        ).execute()
+
     def get_user_engine_settings(self, user_id: str) -> dict[str, Any]:
         """Fetch a user's persistent engine_settings JSONB, or {} if none."""
         if not user_id:

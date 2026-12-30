@@ -2,6 +2,7 @@ import logging
 import signal
 import sys
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -56,6 +57,49 @@ def run_worker():
 
         supabase_client = SupabaseJobClient()
         state.set_status(WorkerStatus.IDLE)
+        started_at = datetime.now(timezone.utc).isoformat()
+        worker_user_id = config.WORKER_USER_ID
+
+        if worker_user_id:
+            _safe_update_supabase(
+                "register worker health",
+                supabase_client.upsert_worker_health,
+                worker_user_id,
+                worker_id,
+                identity["worker_name"],
+                "online",
+                None,
+                started_at,
+            )
+
+            def _heartbeat_loop() -> None:
+                while not stop_event.wait(config.HEARTBEAT_INTERVAL):
+                    hb_status = (
+                        "processing"
+                        if state.status == WorkerStatus.BUSY
+                        else "online"
+                    )
+                    _safe_update_supabase(
+                        "send worker heartbeat",
+                        supabase_client.upsert_worker_health,
+                        worker_user_id,
+                        worker_id,
+                        identity["worker_name"],
+                        hb_status,
+                        state.current_job_id,
+                        started_at,
+                    )
+
+            heartbeat_thread = threading.Thread(
+                target=_heartbeat_loop,
+                name="worker-heartbeat",
+                daemon=True,
+            )
+            heartbeat_thread.start()
+        else:
+            logger.warning(
+                "WORKER_USER_ID is not set; worker health monitoring is disabled."
+            )
 
         backoff = config.POLL_INTERVAL
         max_backoff = 60
@@ -83,6 +127,17 @@ def run_worker():
 
             try:
                 state.set_status(WorkerStatus.BUSY, job_id=job_id)
+                if worker_user_id:
+                    _safe_update_supabase(
+                        "update worker health (processing)",
+                        supabase_client.upsert_worker_health,
+                        worker_user_id,
+                        worker_id,
+                        identity["worker_name"],
+                        "processing",
+                        job_id,
+                        started_at,
+                    )
                 _safe_update_supabase("update progress", supabase_client.update_progress, job_id, 10)
 
                 user_id = job.get("user_id")
@@ -122,6 +177,17 @@ def run_worker():
             finally:
                 if not stop_event.is_set():
                     state.set_status(WorkerStatus.IDLE)
+                    if worker_user_id:
+                        _safe_update_supabase(
+                            "update worker health (online)",
+                            supabase_client.upsert_worker_health,
+                            worker_user_id,
+                            worker_id,
+                            identity["worker_name"],
+                            "online",
+                            None,
+                            started_at,
+                        )
 
     except KeyboardInterrupt:
         logger.info("Shutdown signal received.")

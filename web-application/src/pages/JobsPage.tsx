@@ -5,6 +5,7 @@ import { AlertCircle, Eye, Plus, RefreshCw, Video } from "lucide-react";
 import { useJobs } from "../hooks/useJobs";
 import { JobStatusBadge } from "../components/JobStatusBadge";
 import { JobDetailsDialog } from "../components/JobDetailsDialog";
+import { WorkerStatusSection } from "../components/WorkerStatusSection";
 import { Button } from "../components/ui/button";
 import { Skeleton } from "../components/ui/skeleton";
 import {
@@ -58,6 +59,8 @@ export function JobsPage() {
           </Button>
         </div>
       </div>
+
+      <WorkerStatusSection jobs={jobs} onSelectJob={setSelectedJob} />
 
       {loading ? (
         <div className="rounded-xl border bg-card">
