@@ -6,6 +6,7 @@ import { LoginPage } from './pages/LoginPage';
 import { JobsPage } from './pages/JobsPage';
 import { CreateJobPage } from './pages/CreateJobPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { AccountSettingsPage } from './pages/AccountSettingsPage';
 import { FullPageLoader } from './components/FullPageLoader';
 
 function LoginRoute() {
@@ -33,6 +34,7 @@ export default function App() {
               <Route path="/jobs" element={<JobsPage />} />
               <Route path="/jobs/new" element={<CreateJobPage />} />
               <Route path="/settings" element={<SettingsPage />} />
+              <Route path="/settings/account" element={<AccountSettingsPage />} />
             </Route>
           </Route>
           <Route path="*" element={<Navigate to="/jobs" replace />} />

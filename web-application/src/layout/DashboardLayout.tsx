@@ -1,5 +1,15 @@
-import { NavLink, Outlet, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, LogOut, Scissors, Settings } from 'lucide-react';
+import { useState } from 'react';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import {
+  ChevronDown,
+  ChevronRight,
+  LayoutDashboard,
+  LogOut,
+  Scissors,
+  Settings,
+  SlidersHorizontal,
+  UserCog,
+} from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -14,7 +24,11 @@ import { useAuth } from '../auth/AuthContext';
 
 const navItems = [
   { to: '/jobs', label: 'Jobs', icon: LayoutDashboard },
-  { to: '/settings', label: 'Settings', icon: Settings },
+];
+
+const settingsSubItems = [
+  { to: '/settings', label: 'Engine Defaults', icon: SlidersHorizontal, end: true },
+  { to: '/settings/account', label: 'Account', icon: UserCog, end: true },
 ];
 
 function getInitials(email: string): string {
@@ -26,6 +40,10 @@ function getInitials(email: string): string {
 export function DashboardLayout() {
   const { user, signOut } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [settingsOpen, setSettingsOpen] = useState(
+    location.pathname.startsWith('/settings')
+  );
   const email = user?.email ?? '';
 
   const handleSignOut = async () => {
@@ -60,6 +78,50 @@ export function DashboardLayout() {
               {label}
             </NavLink>
           ))}
+
+          <div className="space-y-1">
+            <button
+              type="button"
+              onClick={() => setSettingsOpen((prev) => !prev)}
+              className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                location.pathname.startsWith('/settings')
+                  ? 'bg-primary/10 text-primary'
+                  : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+              }`}
+            >
+              <span className="flex items-center gap-3">
+                <Settings className="h-4 w-4" />
+                Settings
+              </span>
+              {settingsOpen ? (
+                <ChevronDown className="h-4 w-4" />
+              ) : (
+                <ChevronRight className="h-4 w-4" />
+              )}
+            </button>
+
+            {settingsOpen && (
+              <div className="space-y-1 pl-4">
+                {settingsSubItems.map(({ to, label, icon: Icon, end }) => (
+                  <NavLink
+                    key={to}
+                    to={to}
+                    end={end}
+                    className={({ isActive }) =>
+                      `flex items-center gap-2.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
+                        isActive
+                          ? 'bg-primary/10 text-primary'
+                          : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+                      }`
+                    }
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {label}
+                  </NavLink>
+                ))}
+              </div>
+            )}
+          </div>
         </nav>
 
         <div className="border-t p-3">
