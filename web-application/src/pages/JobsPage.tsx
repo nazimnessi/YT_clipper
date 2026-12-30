@@ -1,10 +1,8 @@
-import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { format } from "date-fns";
 import { AlertCircle, Eye, Plus, RefreshCw, Video } from "lucide-react";
 import { useJobs } from "../hooks/useJobs";
 import { JobStatusBadge } from "../components/JobStatusBadge";
-import { JobDetailsDialog } from "../components/JobDetailsDialog";
 import { WorkerStatusSection } from "../components/WorkerStatusSection";
 import { Button } from "../components/ui/button";
 import { Skeleton } from "../components/ui/skeleton";
@@ -26,8 +24,8 @@ function formatDate(value: string | null): string {
 }
 
 export function JobsPage() {
+  const navigate = useNavigate();
   const { jobs, loading, isRefreshing, error, refetch } = useJobs();
-  const [selectedJob, setSelectedJob] = useState<Job | null>(null);
 
   return (
     <div className="space-y-6">
@@ -60,7 +58,7 @@ export function JobsPage() {
         </div>
       </div>
 
-      <WorkerStatusSection jobs={jobs} onSelectJob={setSelectedJob} />
+      <WorkerStatusSection jobs={jobs} onSelectJob={(job) => navigate(`/jobs/${job.id}`)} />
 
       {loading ? (
         <div className="rounded-xl border bg-card">
@@ -136,13 +134,11 @@ export function JobsPage() {
                       {formatDate(job.completed_at)}
                     </TableCell>
                     <TableCell className="text-right">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setSelectedJob(job)}
-                      >
-                        <Eye className="mr-1.5 h-4 w-4" />
-                        View
+                      <Button variant="ghost" size="sm" asChild>
+                        <Link to={`/jobs/${job.id}`}>
+                          <Eye className="mr-1.5 h-4 w-4" />
+                          View
+                        </Link>
                       </Button>
                     </TableCell>
                   </TableRow>
@@ -152,14 +148,6 @@ export function JobsPage() {
           </Table>
         </div>
       )}
-
-      <JobDetailsDialog
-        job={selectedJob}
-        open={selectedJob !== null}
-        onOpenChange={(open) => {
-          if (!open) setSelectedJob(null);
-        }}
-      />
     </div>
   );
 }

@@ -238,24 +238,64 @@ def _clip_result_record(job: Job, clip: dict, s, status: str = "ok", error: str 
     return rec
 
 
-def _process_clip(job: Job, clip: dict, s, pipe: Pipeline, timings: dict[str, float]) -> dict:
+def _process_clip(
+    job: Job,
+    clip: dict,
+    s,
+    pipe: Pipeline,
+    timings: dict[str, float],
+    emit=None,
+) -> dict:
     """Run all non-upload per-clip pipeline steps and return the summary record."""
     n = clip["index"]
+    clip_meta = {
+        "clip_index": n,
+        "clip_title": clip.get("title"),
+        "start_s": clip.get("start"),
+        "end_s": clip.get("end"),
+        "duration_s": round(float(clip["end"]) - float(clip["start"]), 1)
+        if clip.get("start") is not None and clip.get("end") is not None
+        else None,
+    }
     status, error = ("rendered (pending upload)" if s.upload else "ok"), None
     for i, (name, fn) in enumerate(CLIP_STEPS):
+        step_t0 = time.monotonic()
+        if emit:
+            emit("step_started", name, f"Clip {n}: starting {name}", metadata=clip_meta)
         try:
             _timed(timings, name, fn, job, clip)
+            if emit:
+                elapsed = round(time.monotonic() - step_t0, 1)
+                emit(
+                    "step_completed",
+                    name,
+                    f"Clip {n}: {name} completed in {elapsed:.1f}s",
+                    metadata={**clip_meta, "duration_s_step": elapsed},
+                )
         except KeyboardInterrupt:
             raise
         except Exception as e:  # noqa: BLE001 - one bad clip shouldn't stop the others
-            log.error(f"clip {n}: {name} failed: {first_line(e)[:300]}")
+            err_msg = first_line(e)[:300]
+            log.error(f"clip {n}: {name} failed: {err_msg}")
             log.debug(traceback.format_exc())
+            if emit:
+                elapsed = round(time.monotonic() - step_t0, 1)
+                emit(
+                    "step_failed",
+                    name,
+                    f"Clip {n}: {name} failed: {err_msg}",
+                    metadata={**clip_meta, "duration_s_step": elapsed, "error": err_msg},
+                    level="ERROR",
+                )
             job.state.mark(f"clip_{n}.{name}", status="failed", error=str(e)[:500])
             status, error = f"failed at {name}", first_line(e)[:200]
             rest_weight = sum(WEIGHTS[x] for x, _ in CLIP_STEPS[i + 1:])
             if s.upload:
                 rest_weight += WEIGHTS["publish"]
             pipe.done += rest_weight  # keep the ETA honest
+            for rem_name, _ in CLIP_STEPS[i + 1:]:
+                if emit:
+                    emit("step_skipped", rem_name, f"Clip {n}: {rem_name} skipped (previous step failed)", metadata=clip_meta)
             break
     return _clip_result_record(job, clip, s, status=status, error=error)
 
@@ -365,19 +405,57 @@ def _run_pipeline(
     timings: dict[str, float],
     results: list[dict],
     save_results,
+    on_event=None,
 ) -> None:
     """Execute ingest, highlight, per-clip rendering, and final upload step."""
+    def _emit(event_type: str, step: str, message: str = "", progress: int | None = None, metadata: dict | None = None, level: str = "INFO") -> None:
+        if on_event is None:
+            return
+        try:
+            on_event(event_type, step, message, progress, metadata, level)
+        except Exception:
+            pass
+
     with Pipeline(console, total_weight(s.clips, s.upload)) as pipe:
         job.pipe = pipe
-        _timed(timings, "ingest", ingest.run, job)
+        _emit("step_started", "initializing", "Initializing pipeline and reading input video details")
+        _emit("step_started", "ingest", "Starting video ingest")
+        try:
+            _timed(timings, "ingest", ingest.run, job)
+            _emit("step_completed", "ingest", f"Ingest completed in {timings.get('ingest', 0):.1f}s")
+        except Exception as exc:
+            _emit("step_failed", "ingest", f"Ingest failed: {exc}", level="ERROR")
+            raise
+
+        info = getattr(job, "info", None) or {}
+        init_meta = {
+            "video_url": getattr(job, "url", None),
+            "video_title": info.get("title") or getattr(job, "title", None),
+            "channel": info.get("channel") or info.get("uploader"),
+            "duration_min": round(float(info["duration"]) / 60.0, 1) if info.get("duration") else None,
+            "clips_requested": s.clips,
+            "clip_min_s": getattr(s, "min_len", None),
+            "clip_max_s": getattr(s, "max_len", None),
+            "layout": getattr(s, "layout", None),
+            "upload_enabled": bool(s.upload),
+        }
+        _emit("step_completed", "initializing", "Pipeline initialized", metadata=init_meta)
         ingest_summary_table(job, s)
-        clips = _timed(timings, "highlight", highlight.run, job)
+
+        _emit("step_started", "highlight", "Detecting highlights")
+        try:
+            clips = _timed(timings, "highlight", highlight.run, job)
+        except Exception as exc:
+            _emit("step_failed", "highlight", f"Highlight detection failed: {exc}", level="ERROR")
+            raise
         if not clips:
             message = "No clips were selected: no usable highlights matched the configured clip length."
+            _emit("step_failed", "highlight", message, level="ERROR")
             log.error(message)
             console.print(f"[red]{message}[/]")
             save_results()
             sys.exit(2)
+        _emit("step_completed", "highlight", f"Selected {len(clips)} highlight(s)", metadata={"clips_found": len(clips)})
 
         total_clips = len(clips)
         clip_limit = clips_to_download()
@@ -388,18 +466,32 @@ def _run_pipeline(
 
         ready_to_upload: list[dict] = []
         result_indices: dict[int, int] = {}
-        for clip in clips:
+        _emit("step_started", "fetch", f"Processing {len(clips)} clip(s)")
+        for idx, clip in enumerate(clips):
             item = clip | {"progress_total": total_clips}
-            rec = _process_clip(job, item, s, pipe, timings)
+            rec = _process_clip(job, item, s, pipe, timings, emit=_emit)
             result_indices[clip["index"]] = len(results)
             results.append(rec)
             if rec["status"] == "rendered (pending upload)":
                 ready_to_upload.append(item)
             save_results()
+            pct = int(((idx + 1) / len(clips)) * 100) if clips else 100
+            _emit("progress", "render", f"Processed clip {idx + 1}/{len(clips)}", progress=pct)
+
+        for clip_stage in ("fetch", "transcribe", "frame", "render"):
+            _emit("step_completed", clip_stage, f"{clip_stage.capitalize()} completed in {timings.get(clip_stage, 0):.1f}s")
 
         if s.upload and ready_to_upload:
+            _emit("step_started", "publish", f"Uploading {len(ready_to_upload)} clip(s) to YouTube")
             log.info(f"final step: uploading {len(ready_to_upload)} rendered clip(s) to YouTube")
-            _publish_clips(job, ready_to_upload, s, pipe, timings, results, save_results, result_indices)
+            try:
+                _publish_clips(job, ready_to_upload, s, pipe, timings, results, save_results, result_indices)
+                _emit("step_completed", "publish", f"Published {len(ready_to_upload)} clip(s) to YouTube")
+            except Exception as exc:
+                _emit("step_failed", "publish", f"YouTube publishing failed: {exc}", level="ERROR")
+                raise
+        elif not s.upload:
+            _emit("step_skipped", "publish", "YouTube publishing skipped (upload disabled)")
 
 
 def main() -> None:

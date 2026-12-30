@@ -11,7 +11,8 @@ from rich.logging import RichHandler
 console = Console()   # shared with the progress bar so logs print above it
 
 FILE_FMT = "%(asctime)s %(levelname)-7s [%(step)s] %(message)s"
-_NOISY = ["httpx", "httpx2", "httpcore", "urllib3", "googleapiclient", "google_auth_httplib2",
+_NOISY = ["httpx", "httpx2", "httpcore", "httpcore2", "hpack", "h2",
+          "urllib3", "googleapiclient", "google_auth_httplib2",
           "faster_whisper", "anthropic", "google_genai", "filelock", "huggingface_hub"]
 
 

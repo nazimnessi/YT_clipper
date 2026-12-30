@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from worker.config import config
 from worker.identity import get_worker_identity
 from worker.job_handler import JobHandler
+from worker.job_logger import job_logging_context
 from worker.state import WorkerState, WorkerStatus
 from worker.supabase_client import SupabaseJobClient
 
@@ -146,26 +147,31 @@ def run_worker():
                     if user_id
                     else {}
                 )
-                result = job_handler.execute(job, engine_settings=user_engine_settings)
+                with job_logging_context(supabase_client, job_id, str(user_id) if user_id else None) as job_logger:
+                    result = job_handler.execute(
+                        job,
+                        engine_settings=user_engine_settings,
+                        on_event=job_logger.emit_event,
+                    )
 
-                if result["success"]:
-                    logger.info("Job succeeded: %s", job_id)
-                    _safe_update_supabase(
-                        "mark job completed",
-                        supabase_client.complete_job,
-                        job_id,
-                        result.get("result"),
-                    )
-                else:
-                    err_msg = result.get("message", "unknown error")
-                    logger.error("Job failed: %s (%s)", job_id, err_msg)
-                    _safe_update_supabase(
-                        "mark job failed",
-                        supabase_client.fail_job,
-                        job_id,
-                        err_msg,
-                        result.get("result"),
-                    )
+                    if result["success"]:
+                        logger.info("Job succeeded: %s", job_id)
+                        _safe_update_supabase(
+                            "mark job completed",
+                            supabase_client.complete_job,
+                            job_id,
+                            result.get("result"),
+                        )
+                    else:
+                        err_msg = result.get("message", "unknown error")
+                        logger.error("Job failed: %s (%s)", job_id, err_msg)
+                        _safe_update_supabase(
+                            "mark job failed",
+                            supabase_client.fail_job,
+                            job_id,
+                            err_msg,
+                            result.get("result"),
+                        )
             except Exception as exc:
                 logger.exception("Unexpected error while processing job: %s", job_id)
                 _safe_update_supabase(

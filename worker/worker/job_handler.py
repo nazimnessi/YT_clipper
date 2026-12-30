@@ -95,6 +95,7 @@ class JobHandler:
         self,
         job: dict[str, Any],
         engine_settings: Optional[dict[str, Any]] = None,
+        on_event: Optional[Any] = None,
     ) -> dict[str, Any]:
         job_id = str(job.get("id", "unknown"))
 
@@ -108,6 +109,7 @@ class JobHandler:
                 env=env_overrides or None,
                 cleanup=False,
                 job_id=job_id,
+                on_event=on_event,
             )
 
             success = job_result.status in ("completed", "partial")

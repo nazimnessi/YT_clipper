@@ -122,3 +122,9 @@ class SupabaseJobClient:
         except Exception:
             logger.exception("Failed to fetch engine_settings for user %s", user_id)
         return {}
+
+    def insert_job_logs(self, logs: list[dict[str, Any]]) -> None:
+        """Batch-insert job log entries into Supabase."""
+        if not logs:
+            return
+        self.client.table("job_logs").insert(logs).execute()

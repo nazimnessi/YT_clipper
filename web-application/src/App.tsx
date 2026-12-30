@@ -4,6 +4,7 @@ import { ProtectedLayout } from './auth/ProtectedLayout';
 import { DashboardLayout } from './layout/DashboardLayout';
 import { LoginPage } from './pages/LoginPage';
 import { JobsPage } from './pages/JobsPage';
+import { JobDetailsPage } from './pages/JobDetailsPage';
 import { CreateJobPage } from './pages/CreateJobPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { AccountSettingsPage } from './pages/AccountSettingsPage';
@@ -33,6 +34,7 @@ export default function App() {
             <Route element={<DashboardLayout />}>
               <Route path="/jobs" element={<JobsPage />} />
               <Route path="/jobs/new" element={<CreateJobPage />} />
+              <Route path="/jobs/:id" element={<JobDetailsPage />} />
               <Route path="/settings" element={<SettingsPage />} />
               <Route path="/settings/account" element={<AccountSettingsPage />} />
             </Route>

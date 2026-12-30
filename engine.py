@@ -107,6 +107,7 @@ def run_job(
     yt_credentials: dict[str, Any] | None = None,
     cleanup: bool = False,
     job_id: str | None = None,
+    on_event: Any | None = None,
 ) -> JobResult:
     """Run the clipper pipeline programmatically and return a `JobResult`.
 
@@ -173,7 +174,7 @@ def run_job(
                 if s.upload_video:
                     _run_upload_only(job, s, timings, results, save_results)
                 else:
-                    _run_pipeline(job, s, timings, results, save_results)
+                    _run_pipeline(job, s, timings, results, save_results, on_event=on_event)
                 save_results()
             finally:
                 logs.remove_handler(vlog)
