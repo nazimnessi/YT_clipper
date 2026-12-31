@@ -182,6 +182,21 @@ def build_video_segments(shots, W: int, H: int, video_type: str, detector_ok: bo
     segs = []
     for start, end, samples in shots:
         faces = video_layouts.face_elements(samples, H, W) if detector_ok else []
+        if not faces and video_type in ("general", "presentation"):
+            current = {
+                "start": start,
+                "end": end,
+                "layout": "wide",
+                "crops": [],
+            }
+            if segs and end - start < MIN_SHOT:
+                current = {k: v for k, v in segs[-1].items() if k not in ("start", "end")}
+                current = {"start": start, "end": end, **current}
+            if segs and segs[-1]["layout"] == "wide" and current["layout"] == "wide":
+                segs[-1]["end"] = end
+            else:
+                segs.append(current)
+            continue
         selected_type, layout_name, regions = _resolve_shot_composition(video_type, faces, W, H)
         conventional_layout = "stacked" if layout_name in stacked_names else "single"
         composition = {"video_type": selected_type, "layout": layout_name, "regions": regions}

@@ -190,6 +190,7 @@ def face_elements(
     elements = [
         tuple(statistics.median(face[i] for face in track) for i in range(4))
         for track in tracks
+        if len(track) >= max(2, round(len(valid) * 0.3))
     ]
     return sorted(elements, key=lambda face: face[0] + face[2] / 2)
 
@@ -210,7 +211,8 @@ def _cover_crop(width: int, height: int, aspect: float) -> list[int]:
 
 def _face_crop(face, width: int, height: int, aspect: float) -> list[int]:
     x, y, fw, fh = face
-    crop_height = max(fh * 1.2, fw * 1.2 / aspect)
+    min_crop_height = height if aspect <= 9 / 16 + 0.05 else height * 0.55
+    crop_height = max(fh * 2.8, fw * 2.8 / aspect, min_crop_height)
     crop_width = crop_height * aspect
     if crop_width > width:
         crop_width, crop_height = width, width / aspect
@@ -218,7 +220,7 @@ def _face_crop(face, width: int, height: int, aspect: float) -> list[int]:
         crop_width, crop_height = height * aspect, height
     cx, cy = x + fw / 2, y + fh / 2
     left = min(max(cx - crop_width / 2, 0), width - crop_width)
-    top = min(max(cy - crop_height / 2, 0), height - crop_height)
+    top = min(max(cy - crop_height * 0.4, 0), height - crop_height)
     cw, ch = min(width, _even(crop_width)), min(height, _even(crop_height))
     return [_even(min(max(left, 0), width - cw)), _even(min(max(top, 0), height - ch)), cw, ch]
 
@@ -249,7 +251,8 @@ def compose_regions(video_type: str, layout_name: str, faces: list, width: int, 
         aspect = (region["width"] * 1080) / (region["height"] * 1920)
         face_index = _FACE_SOURCES.get(region["source"])
         if region["source"] == "main_video" and faces:
-            rendered["crop"] = _face_crop(faces[0], width, height, aspect)
+            dominant = max(faces, key=lambda f: f[2] * f[3])
+            rendered["crop"] = _face_crop(dominant, width, height, aspect)
             rendered["element_id"] = "person" if video_type == "general" else region["source"]
         elif face_index is not None:
             if face_index >= len(faces):
