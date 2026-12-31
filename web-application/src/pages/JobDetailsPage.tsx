@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { AlertCircle, ArrowLeft, ExternalLink, Film } from 'lucide-react';
+import { AlertCircle, ArrowLeft, ExternalLink, Film, Upload } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../auth/AuthContext';
 import { JobStatusBadge } from '../components/JobStatusBadge';
 import { JobLogsSection } from '../components/JobLogsSection';
+import { Button } from '../components/ui/button';
 import type { Job } from '../types/job';
 
 interface ClipResult {
@@ -32,6 +33,43 @@ export function JobDetailsPage() {
   const [job, setJob] = useState<Job | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+
+  const canUpload =
+    job !== null &&
+    job.status === 'completed' &&
+    Array.isArray(job.result?.clips) &&
+    job.result.clips.length > 0 &&
+    (!job.job_config?.upload_to_youtube ||
+      job.result.clips.some((c) => !(c as ClipResult).url));
+
+  const handleUpload = async () => {
+    if (!job || uploading) return;
+    setUploading(true);
+    setError(null);
+    try {
+      const nextConfig = {
+        ...(job.job_config ?? {}),
+        upload_to_youtube: true,
+      };
+      const { error: updateError } = await supabase
+        .from('jobs')
+        .update({
+          status: 'pending',
+          error: null,
+          completed_at: null,
+          job_config: nextConfig,
+        })
+        .eq('id', job.id)
+        .eq('status', 'completed');
+      if (updateError) throw updateError;
+      await fetchJob(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to queue upload');
+    } finally {
+      setUploading(false);
+    }
+  };
 
   const fetchJob = useCallback(
     async (isBackground = false) => {
@@ -120,7 +158,20 @@ export function JobDetailsPage() {
                   ID: {job.id}
                 </p>
               </div>
-              <JobStatusBadge status={job.status} />
+              <div className="flex items-center gap-2">
+                {canUpload && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={uploading}
+                    onClick={() => void handleUpload()}
+                  >
+                    <Upload className="mr-1.5 h-4 w-4" />
+                    {uploading ? 'Queueing...' : 'Upload'}
+                  </Button>
+                )}
+                <JobStatusBadge status={job.status} />
+              </div>
             </div>
 
             {job.error && (

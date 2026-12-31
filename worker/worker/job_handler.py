@@ -87,7 +87,22 @@ def resolve_job_settings(
     if job_config.get("privacy") in ("private", "unlisted", "public"):
         settings["privacy"] = job_config["privacy"]
 
+    # Manual upload / retry: if upload is enabled and generated clips already exist on disk,
+    # run upload-only mode to skip download, transcription, framing, and rendering.
+    if settings.get("upload") and not settings.get("upload_video"):
+        result = job.get("result") or {}
+        output_dir = result.get("output_dir") if isinstance(result, dict) else None
+        if output_dir and _has_rendered_clips(Path(output_dir)):
+            settings["upload_video"] = str(output_dir)
+
     return settings, env_overrides
+
+
+def _has_rendered_clips(folder: Path) -> bool:
+    """Return True if `folder` exists and contains at least one rendered `final.mp4` clip."""
+    if not folder.is_dir():
+        return False
+    return any(folder.glob("clip_*/final.mp4"))
 
 
 class JobHandler:

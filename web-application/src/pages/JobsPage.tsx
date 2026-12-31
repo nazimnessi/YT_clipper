@@ -11,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   Repeat,
+  Upload,
   Video,
 } from "lucide-react";
 import { supabase } from "../lib/supabase";
@@ -142,6 +143,36 @@ export function JobsPage() {
         });
         if (rpcErr) throw rpcErr;
       }
+    });
+  };
+
+  const canUploadJob = (job: Job): boolean => {
+    const clips = Array.isArray(job.result?.clips) ? job.result.clips : [];
+    if (job.status !== "completed" || clips.length === 0) return false;
+    const hasUnuploadedClip = clips.some((c) => {
+      const clip = c as { url?: string | null };
+      return !clip.url;
+    });
+    return !job.job_config?.upload_to_youtube || hasUnuploadedClip;
+  };
+
+  const handleUpload = (job: Job) => {
+    void runAction(job.id, async () => {
+      const nextConfig = {
+        ...(job.job_config ?? {}),
+        upload_to_youtube: true,
+      };
+      const { error: updateErr } = await supabase
+        .from("jobs")
+        .update({
+          status: "pending",
+          error: null,
+          completed_at: null,
+          job_config: nextConfig,
+        })
+        .eq("id", job.id)
+        .eq("status", "completed");
+      if (updateErr) throw updateErr;
     });
   };
 
@@ -366,6 +397,18 @@ export function JobsPage() {
                             title={recurrence ? "Cancel recurring schedule" : "Cancel scheduled job"}
                           >
                             <Ban className="h-4 w-4 text-destructive" />
+                          </Button>
+                        )}
+                        {canUploadJob(job) && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() => handleUpload(job)}
+                            title="Upload generated clips to YouTube"
+                          >
+                            <Upload className="mr-1.5 h-4 w-4" />
+                            Upload
                           </Button>
                         )}
                         <Button variant="ghost" size="sm" asChild>
