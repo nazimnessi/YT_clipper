@@ -8,6 +8,30 @@ import threading
 from collections import deque
 
 
+_EXIT_CODE_HINTS: dict[int, str] = {
+    -1: "operation not permitted (EPERM)",
+    -2: "no such file or directory (ENOENT)",
+    -5: "I/O error (EIO)",
+    -12: "out of memory (ENOMEM) — free up RAM/close heavy apps and retry",
+    -13: "permission denied (EACCES)",
+    -17: "file already exists (EEXIST)",
+    -22: "invalid argument (EINVAL)",
+    -28: "no space left on device (ENOSPC) — free up disk space and retry",
+    -32: "broken pipe (EPIPE)",
+}
+
+
+def _explain_exit_code(code: int) -> str:
+    """Return a human-readable hint for common FFmpeg exit codes (including Windows u32 wrap)."""
+    signed = code - 0x100000000 if code > 0x7FFFFFFF else code
+    hint = _EXIT_CODE_HINTS.get(signed)
+    if hint:
+        return f"{code} ({hint})"
+    if signed != code:
+        return f"{code} (signed {signed})"
+    return str(code)
+
+
 class FFmpegError(RuntimeError):
     """Raised when `ffmpeg` or `ffprobe` exits with a non-zero status."""
 
@@ -71,4 +95,4 @@ def run(args: list, duration: float | None = None, on_progress=None, log=None, c
     proc.wait()
     t.join(timeout=2)
     if proc.returncode != 0:
-        raise FFmpegError(f"ffmpeg exited with {proc.returncode}:\n" + "".join(err_tail)[-2000:])
+        raise FFmpegError(f"ffmpeg exited with {_explain_exit_code(proc.returncode)}:\n" + "".join(err_tail)[-2000:])

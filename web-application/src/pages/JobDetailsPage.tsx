@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { AlertCircle, ArrowLeft, ExternalLink, Film, Upload } from 'lucide-react';
+import { AlertCircle, ArrowLeft, ExternalLink, Film, RotateCcw, Upload } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../auth/AuthContext';
 import { JobStatusBadge } from '../components/JobStatusBadge';
@@ -34,6 +34,24 @@ export function JobDetailsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+
+  const handleRetry = async () => {
+    if (!job || retrying || job.status !== 'failed') return;
+    setRetrying(true);
+    setError(null);
+    try {
+      const { error: rpcErr } = await supabase.rpc('retry_failed_job', {
+        p_job_id: job.id,
+      });
+      if (rpcErr) throw rpcErr;
+      await fetchJob(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to retry job');
+    } finally {
+      setRetrying(false);
+    }
+  };
 
   const canUpload =
     job !== null &&
@@ -159,6 +177,17 @@ export function JobDetailsPage() {
                 </p>
               </div>
               <div className="flex items-center gap-2">
+                {job.status === 'failed' && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={retrying}
+                    onClick={() => void handleRetry()}
+                  >
+                    <RotateCcw className="mr-1.5 h-4 w-4" />
+                    {retrying ? 'Retrying...' : 'Retry'}
+                  </Button>
+                )}
                 {canUpload && (
                   <Button
                     size="sm"

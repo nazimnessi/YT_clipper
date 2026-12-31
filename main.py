@@ -314,6 +314,7 @@ def _publish_clips(
     results: list[dict],
     save_results,
     result_indices: dict[int, int] | None = None,
+    emit=None,
 ) -> None:
     """Upload rendered clips as the final step, stopping early on YouTube upload/quota limits."""
     def store(clip_index: int, rec: dict) -> None:
@@ -324,14 +325,44 @@ def _publish_clips(
 
     for idx, item in enumerate(items):
         n = item["index"]
+        clip_meta = {
+            "clip_index": n,
+            "clip_title": item.get("title"),
+            "start_s": item.get("start"),
+            "end_s": item.get("end"),
+            "duration_s": round(float(item["end"]) - float(item["start"]), 1)
+            if item.get("start") is not None and item.get("end") is not None
+            else None,
+        }
         status, error = "ok", None
+        step_t0 = time.monotonic()
+        if emit:
+            emit("step_started", "publish", f"Clip {n}: starting publish", metadata=clip_meta)
         try:
             _timed(timings, "publish", publish.run, job, item)
+            if emit:
+                elapsed = round(time.monotonic() - step_t0, 1)
+                emit(
+                    "step_completed",
+                    "publish",
+                    f"Clip {n}: publish completed in {elapsed:.1f}s",
+                    metadata={**clip_meta, "duration_s_step": elapsed},
+                )
         except KeyboardInterrupt:
             raise
         except Exception as e:  # noqa: BLE001
-            log.error(f"clip {n}: publish failed: {first_line(e)[:300]}")
+            err_msg = first_line(e)[:300]
+            log.error(f"clip {n}: publish failed: {err_msg}")
             log.debug(traceback.format_exc())
+            if emit:
+                elapsed = round(time.monotonic() - step_t0, 1)
+                emit(
+                    "step_failed",
+                    "publish",
+                    f"Clip {n}: publish failed: {err_msg}",
+                    metadata={**clip_meta, "duration_s_step": elapsed, "error": err_msg},
+                    level="ERROR",
+                )
             job.state.mark(f"clip_{n}.publish", status="failed", error=str(e)[:500])
             status, error = "failed at publish", first_line(e)[:200]
             store(n, _clip_result_record(job, item, s, status=status, error=error))
@@ -343,6 +374,14 @@ def _publish_clips(
                 )
                 for rem in items[idx + 1:]:
                     pipe.done += WEIGHTS["publish"]
+                    if emit:
+                        rem_meta = {"clip_index": rem["index"], "clip_title": rem.get("title")}
+                        emit(
+                            "step_skipped",
+                            "publish",
+                            f"Clip {rem['index']}: publish skipped (upload limit reached)",
+                            metadata=rem_meta,
+                        )
                     store(rem["index"], _clip_result_record(job, rem, s, status="skipped (upload limit)"))
                 save_results()
                 break
@@ -485,7 +524,7 @@ def _run_pipeline(
             _emit("step_started", "publish", f"Uploading {len(ready_to_upload)} clip(s) to YouTube")
             log.info(f"final step: uploading {len(ready_to_upload)} rendered clip(s) to YouTube")
             try:
-                _publish_clips(job, ready_to_upload, s, pipe, timings, results, save_results, result_indices)
+                _publish_clips(job, ready_to_upload, s, pipe, timings, results, save_results, result_indices, emit=_emit)
                 _emit("step_completed", "publish", f"Published {len(ready_to_upload)} clip(s) to YouTube")
             except Exception as exc:
                 _emit("step_failed", "publish", f"YouTube publishing failed: {exc}", level="ERROR")

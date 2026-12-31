@@ -11,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   Repeat,
+  RotateCcw,
   Upload,
   Video,
 } from "lucide-react";
@@ -143,6 +144,15 @@ export function JobsPage() {
         });
         if (rpcErr) throw rpcErr;
       }
+    });
+  };
+
+  const handleRetry = (job: Job) => {
+    void runAction(job.id, async () => {
+      const { error: rpcErr } = await supabase.rpc("retry_failed_job", {
+        p_job_id: job.id,
+      });
+      if (rpcErr) throw rpcErr;
     });
   };
 
@@ -397,6 +407,18 @@ export function JobsPage() {
                             title={recurrence ? "Cancel recurring schedule" : "Cancel scheduled job"}
                           >
                             <Ban className="h-4 w-4 text-destructive" />
+                          </Button>
+                        )}
+                        {job.status === "failed" && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() => handleRetry(job)}
+                            title="Retry failed job"
+                          >
+                            <RotateCcw className="mr-1.5 h-4 w-4" />
+                            Retry
                           </Button>
                         )}
                         {canUploadJob(job) && (
