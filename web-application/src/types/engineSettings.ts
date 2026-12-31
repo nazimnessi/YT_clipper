@@ -14,6 +14,24 @@ export const DEFAULT_ENGINE_SETTINGS: EngineSettingsValues = {
   NICHE_LANGUAGE: 'en',
 };
 
+export type RecurrenceFrequency =
+  | 'hourly'
+  | 'daily'
+  | 'weekly'
+  | 'weekdays'
+  | 'monthly';
+
+export type RecurrenceState = 'enabled' | 'paused' | 'cancelled';
+
+export interface RecurrenceConfig {
+  id: string;
+  frequency: RecurrenceFrequency;
+  interval: number;
+  weekdays?: number[]; // ISO weekdays: 1 (Mon) .. 7 (Sun)
+  timezone: string;
+  state: RecurrenceState;
+}
+
 export interface JobConfigSnapshot {
   source_type: 'url' | 'niche';
   video_url?: string | null;
@@ -28,4 +46,5 @@ export interface JobConfigSnapshot {
   use_suggested_video_layout?: boolean;
   upload_to_youtube?: boolean;
   privacy?: 'private' | 'unlisted' | 'public';
+  recurrence?: RecurrenceConfig;
 }

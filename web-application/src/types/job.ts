@@ -1,4 +1,12 @@
-export type JobStatus = 'pending' | 'processing' | 'completed' | 'failed';
+import type { JobConfigSnapshot } from './engineSettings';
+
+export type JobStatus =
+  | 'scheduled'
+  | 'pending'
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
 
 export interface Job {
   id: string;
@@ -10,6 +18,8 @@ export interface Job {
   result: Record<string, unknown> | null;
   error: string | null;
   worker_id: string | null;
+  job_config: JobConfigSnapshot | null;
+  scheduled_at: string | null;
   created_at: string;
   started_at: string | null;
   completed_at: string | null;

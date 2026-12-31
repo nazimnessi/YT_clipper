@@ -1,4 +1,4 @@
-import { CheckCircle2, Clock, Loader2, XCircle } from 'lucide-react';
+import { Ban, CalendarClock, CheckCircle2, Clock, Loader2, XCircle } from 'lucide-react';
 import { Badge } from './ui/badge';
 import type { JobStatus } from '../types/job';
 
@@ -10,6 +10,12 @@ interface StatusConfig {
 }
 
 const STATUS_CONFIG: Record<JobStatus, StatusConfig> = {
+  scheduled: {
+    label: 'Scheduled',
+    className:
+      'border-violet-500/30 bg-violet-500/10 text-violet-400 hover:bg-violet-500/15',
+    icon: CalendarClock,
+  },
   pending: {
     label: 'Pending',
     className:
@@ -34,6 +40,12 @@ const STATUS_CONFIG: Record<JobStatus, StatusConfig> = {
     className:
       'border-destructive/40 bg-destructive/10 text-destructive hover:bg-destructive/15',
     icon: XCircle,
+  },
+  cancelled: {
+    label: 'Cancelled',
+    className:
+      'border-muted-foreground/30 bg-muted/50 text-muted-foreground hover:bg-muted/70',
+    icon: Ban,
   },
 };
 
