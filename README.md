@@ -212,3 +212,54 @@ Limits:
 | A clip looks wrong | Look at `clip_N/frame.json` and `filter.txt`, then re-run `frame.py` or `render.py` for that clip with `--force`. |
 
 Only clip creators who allow it, and always credit them. The uploaded description includes the credit automatically.
+
+---
+
+## 6. Worker (Background Job Runner)
+
+The worker polls Supabase for queued jobs, runs the clipping pipeline using each user's saved engine settings, reports heartbeats/health, and streams logs back to the `job_logs` table.
+
+### Configure
+Copy/create `worker/.env` with your Supabase and worker credentials:
+- `SUPABASE_URL` / service key (for claiming jobs, updating progress/status, and writing logs)
+- `WORKER_USER_ID` (enables worker health monitoring and heartbeats)
+- `POLL_INTERVAL`, `HEARTBEAT_INTERVAL`, `LOG_LEVEL` (optional tuning)
+
+### Run
+From the repository root:
+```powershell
+.\venv\Scripts\python.exe worker\worker\main.py
+```
+
+The worker automatically:
+- Registers its identity and sends periodic heartbeats (`online` / `processing`).
+- Claims pending jobs from Supabase with exponential backoff on connection errors.
+- Captures pipeline logs, `stdout`/`stderr`, and structured stage events into Supabase `job_logs`.
+- Marks jobs as `completed` (including partial completion if an individual clip fails) or `failed`.
+
+---
+
+## 7. Web Application
+
+The dashboard lives in `web-application/` (React + Vite + TypeScript + Tailwind CSS + Supabase) and lets you create, schedule, retry, and monitor clipping jobs.
+
+### Features
+- **Job management:** Submit new jobs, view status/history, schedule recurring jobs, and retry failed jobs.
+- **Worker health monitoring:** Displays live worker online/processing status.
+- **Account & engine settings:** Configure default pipeline settings per user.
+- **Pipeline logs (`JobLogsSection`):** Three views for every job:
+  - **Live Progress** *(default)*: dual terminal-style progress bars (`Overall` + active stage) with percentage, elapsed time, ETA, and the latest log lines.
+  - **Stages**: grouped view across global stages (`Initializing`, `Ingest`, `Highlight Detection`) and per-clip sub-stages (`Fetch`, `Transcribe`, `Frame`, `Render`, `Publish`).
+  - **Raw**: full filterable log stream (`ALL`, `INFO`, `WARNING`, `ERROR`) with auto-scroll.
+
+### Run locally
+```powershell
+cd web-application
+npm install
+npm run dev
+```
+
+Build for production:
+```powershell
+npm run build
+```
