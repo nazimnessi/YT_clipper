@@ -89,7 +89,8 @@ class BatchedJobLogger:
         if not self.user_id:
             return
         text = _ANSI_ESCAPE_RE.sub("", message or "").strip()
-        if not text or _PROGRESS_BAR_RE.search(text):
+        norm_level = _normalize_level(level)
+        if not text or (norm_level == "INFO" and _PROGRESS_BAR_RE.search(text)):
             return
 
         cleaned = truncate_message(sanitize_message(text))
@@ -102,7 +103,7 @@ class BatchedJobLogger:
             entry = {
                 "job_id": self.job_id,
                 "user_id": str(self.user_id),
-                "level": _normalize_level(level),
+                "level": norm_level,
                 "message": cleaned,
                 "event_type": "log",
                 "step": step,

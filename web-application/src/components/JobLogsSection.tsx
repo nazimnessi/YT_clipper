@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Activity,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -186,6 +187,71 @@ function InitSummaryCard({ metadata }: { metadata: Record<string, unknown> }) {
   );
 }
 
+function formatHms(totalSec: number | null): string {
+  if (totalSec === null || !Number.isFinite(totalSec) || totalSec < 0) return '--:--:--';
+  const sec = Math.floor(totalSec);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function estimateEtaSeconds(elapsedSec: number, pct: number): number | null {
+  if (elapsedSec <= 0 || pct <= 0 || pct >= 100) return null;
+  const totalEst = elapsedSec / (pct / 100);
+  return Math.max(0, totalEst - elapsedSec);
+}
+
+function RichProgressBarRow({
+  label,
+  percent,
+  elapsedSec,
+  etaSec,
+  active,
+  indeterminate,
+}: {
+  label: string;
+  percent: number;
+  elapsedSec: number;
+  etaSec: number | null;
+  active: boolean;
+  indeterminate?: boolean;
+}) {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  return (
+    <div className="flex items-center gap-3 font-mono text-xs">
+      <div className="flex items-center gap-2 w-48 sm:w-56 shrink-0 min-w-0">
+        {active ? (
+          <Loader2 className="h-3.5 w-3.5 text-emerald-400 animate-spin shrink-0" />
+        ) : clamped >= 100 ? (
+          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+        ) : (
+          <Circle className="h-3.5 w-3.5 text-zinc-600 shrink-0" />
+        )}
+        <span className="truncate text-cyan-300" title={label}>
+          {label}
+        </span>
+      </div>
+      <div className="flex-1 h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+        {indeterminate ? (
+          <div className="h-full w-1/3 rounded-full bg-pink-500 animate-pulse" />
+        ) : (
+          <div
+            className="h-full rounded-full bg-pink-500 transition-[width] duration-300 ease-out"
+            style={{ width: `${clamped}%` }}
+          />
+        )}
+      </div>
+      <div className="flex items-center gap-2 shrink-0 tabular-nums">
+        <span className="w-9 text-right text-violet-400">{clamped}%</span>
+        <span className="text-amber-300">{formatHms(elapsedSec)}</span>
+        <span className="text-zinc-500">ETA</span>
+        <span className="text-sky-400 w-16 text-right">{formatHms(etaSec)}</span>
+      </div>
+    </div>
+  );
+}
+
 function LogRow({ entry }: { entry: JobLog }) {
   return (
     <div className={`flex items-start gap-3 px-4 py-1.5 ${LEVEL_ROW_STYLES[entry.level]}`}>
@@ -213,7 +279,7 @@ export function JobLogsSection({
 }: JobLogsSectionProps) {
   const { logs, loading, error, refetch } = useJobLogs(jobId, jobStatus);
   const [levelFilter, setLevelFilter] = useState<LevelFilter>('ALL');
-  const [viewMode, setViewMode] = useState<'sections' | 'raw'>('sections');
+  const [viewMode, setViewMode] = useState<'sections' | 'raw' | 'progress'>('progress');
   const [autoScroll, setAutoScroll] = useState(true);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const userToggledRef = useRef<Set<string>>(new Set());
@@ -430,6 +496,18 @@ export function JobLogsSection({
           <div className="flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-0.5">
             <button
               type="button"
+              onClick={() => setViewMode('progress')}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                viewMode === 'progress'
+                  ? 'bg-zinc-800 text-white'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Activity className="h-3 w-3" />
+              Live Progress
+            </button>
+            <button
+              type="button"
               onClick={() => setViewMode('sections')}
               className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
                 viewMode === 'sections'
@@ -516,6 +594,119 @@ export function JobLogsSection({
             {isPolling ? 'Waiting for pipeline output...' : 'Logs will appear here when available.'}
           </p>
         </div>
+      ) : viewMode === 'progress' ? (
+        (() => {
+          const elapsedSec = startedAt
+            ? Math.max(
+                0,
+                Math.floor(
+                  ((completedAt ? new Date(completedAt).getTime() : nowMs) -
+                    new Date(startedAt).getTime()) /
+                    1000
+                )
+              )
+            : 0;
+
+          const activeGlobal = globalStages.find((s) => s.state === 'running');
+          const activeClip = clips.find((c) => c.state === 'running');
+          const activeClipStage = activeClip?.stages.find((s) => s.state === 'running');
+          const activeStage = activeClipStage ?? activeGlobal ?? null;
+
+          const lastStageLog =
+            activeStage && activeStage.logs.length > 0
+              ? activeStage.logs[activeStage.logs.length - 1]
+              : logs[logs.length - 1] ?? null;
+
+          let stagePct = activeStage?.state === 'completed' ? 100 : 0;
+          let stageLabel = activeClip && activeClipStage
+            ? `clip ${activeClip.index} · ${activeClipStage.label}`
+            : currentStageLabel;
+          let stageElapsedSec = elapsedSec;
+
+          if (activeStage?.startedAt) {
+            stageElapsedSec = Math.max(
+              0,
+              Math.floor(
+                ((completedAt ? new Date(completedAt).getTime() : nowMs) -
+                  new Date(activeStage.startedAt).getTime()) /
+                  1000
+              )
+            );
+          }
+
+          const metaPct = lastStageLog?.metadata?.stage_pct ?? lastStageLog?.metadata?.percent;
+          if (typeof metaPct === 'number' && Number.isFinite(metaPct)) {
+            stagePct = metaPct;
+          } else if (lastStageLog?.message) {
+            const pctMatch = lastStageLog.message.match(/(\d{1,3})\s*%/);
+            const ratioMatch = lastStageLog.message.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*s?/);
+            if (pctMatch) {
+              stagePct = Number(pctMatch[1]);
+            } else if (ratioMatch) {
+              const cur = Number(ratioMatch[1]);
+              const tot = Number(ratioMatch[2]);
+              if (tot > 0) stagePct = (cur / tot) * 100;
+              stageLabel = `${activeStage?.key ?? 'stage'} ${ratioMatch[1]}/${ratioMatch[2]}s`;
+            }
+          }
+
+          if (typeof lastStageLog?.metadata?.stage_label === 'string') {
+            stageLabel = lastStageLog.metadata.stage_label;
+          }
+
+          const overallEta =
+            jobStatus === 'completed' || jobStatus === 'failed'
+              ? 0
+              : estimateEtaSeconds(elapsedSec, overallPercent);
+          const stageEta =
+            jobStatus === 'completed' || jobStatus === 'failed'
+              ? 0
+              : estimateEtaSeconds(stageElapsedSec, stagePct);
+
+          const recentLogs = filteredLogs.slice(-12);
+
+          return (
+            <div className="divide-y divide-zinc-800/80">
+              <div className="bg-black/40 px-4 py-4 space-y-2.5">
+                <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500 mb-1">
+                  <span>
+                    Stage {completedStagesCount}/{totalStagesCount}
+                  </span>
+                  <span>
+                    {isPolling
+                      ? 'Live preview (updates from latest stage logs / metadata)'
+                      : `Job ${jobStatus}`}
+                  </span>
+                </div>
+                <RichProgressBarRow
+                  label="Overall"
+                  percent={jobStatus === 'completed' ? 100 : overallPercent}
+                  elapsedSec={elapsedSec}
+                  etaSec={overallEta}
+                  active={isPolling}
+                  indeterminate={isIndeterminate}
+                />
+                <RichProgressBarRow
+                  label={stageLabel}
+                  percent={jobStatus === 'completed' ? 100 : stagePct}
+                  elapsedSec={stageElapsedSec}
+                  etaSec={stageEta}
+                  active={isPolling}
+                  indeterminate={isPolling && stagePct === 0}
+                />
+              </div>
+              <div className="max-h-[360px] overflow-y-auto font-mono text-xs divide-y divide-zinc-900">
+                {recentLogs.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-zinc-500 font-mono">
+                    No {levelFilter} logs
+                  </div>
+                ) : (
+                  recentLogs.map((entry) => <LogRow key={entry.id} entry={entry} />)
+                )}
+              </div>
+            </div>
+          );
+        })()
       ) : viewMode === 'raw' ? (
         <div
           ref={scrollContainerRef}
